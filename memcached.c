@@ -27,7 +27,7 @@
 #include <sys/uio.h>
 #include <ctype.h>
 #include <stdarg.h>
-#include <linux/io_uring.h>
+#include <poll.h>
 #include <liburing.h>
 
 /* some POSIX systems need the following definition
@@ -98,6 +98,13 @@ static void event_handler(const evutil_socket_t fd, const short which, void *arg
 static void conn_close(conn *c);
 static void conn_init(void);
 static bool update_event(conn *c, const int new_flags);
+static void conn_io_uring_detach(conn *c);
+static void conn_io_uring_arm_recv(conn *c);
+static void conn_io_uring_arm_recv_item(conn *c, void *buf, size_t len);
+static void conn_io_uring_arm_poll(conn *c, short mask);
+static bool conn_io_uring_queue_send(conn *c);
+static bool conn_io_uring_take_rx(conn *c, int res, int bid);
+static inline void conn_io_uring_score_read(conn *c, bool big);
 static void complete_nread(conn *c);
 
 static void conn_free(conn *c);
@@ -144,6 +151,12 @@ ssize_t tcp_write(conn *c, void *buf, size_t count) {
 }
 
 static enum transmit_result transmit(conn *c);
+static int _transmit_pre(conn *c, struct iovec *iovs, int iovused, bool one_resp);
+static void _transmit_post(conn *c, ssize_t res);
+
+/* True for client connections served through a worker's io_uring ring. */
+#define conn_uses_io_uring(c) \
+    (settings.use_io_uring && (c)->thread != NULL && !IS_UDP((c)->transport))
 
 /* This reduces the latency without adding lots of extra wiring to be able to
  * notify the listener thread of when to listen again.
@@ -218,7 +231,7 @@ static void settings_init(void) {
     settings.use_io_uring = false;
     settings.use_io_uring_registered_buffers = false;
     settings.io_uring_depth = 1024; /* default io_uring depth */
-    settings.io_uring_buf_count = 1024; /* default number of registered buffers (32 * 1MB = 32MB per thread) */
+    settings.io_uring_buf_count = 1024; /* read buffers per worker thread, READ_BUFFER_SIZE each: 16 MB */
     settings.use_cas = true;
     settings.access = 0700;
     settings.port = 11211;
@@ -332,7 +345,10 @@ static void *conn_timeout_thread(void *arg) {
             if (!IS_TCP(c->transport))
                 continue;
 
-            if (c->state != conn_new_cmd && c->state != conn_read)
+            /* an idle io_uring connection sits in conn_waiting, see
+             * conn_close_idle() */
+            if (c->state != conn_new_cmd && c->state != conn_read &&
+                !(settings.use_io_uring && c->state == conn_waiting))
                 continue;
 
             if ((current_time - c->last_cmd_time) > settings.idle_timeout) {
@@ -400,7 +416,11 @@ int stop_conn_timeout_thread(void) {
  */
 static void rbuf_release(conn *c) {
     if (c->rbuf != NULL && c->rbytes == 0 && !IS_UDP(c->transport)) {
-        if (c->rbuf_malloced) {
+        if (c->rbuf_provided) {
+            /* an io_uring provided buffer: hand it back to the kernel */
+            io_uring_buf_recycle(c->thread, c->rbuf_bid);
+            c->rbuf_provided = false;
+        } else if (c->rbuf_malloced) {
             free(c->rbuf);
             c->rbuf_malloced = false;
         } else {
@@ -438,7 +458,12 @@ bool rbuf_switch_to_malloc(conn *c) {
         return false;
 
     memcpy(tmp, c->rcurr, c->rbytes);
-    do_cache_free(c->thread->rbuf_cache, c->rbuf);
+    if (c->rbuf_provided) {
+        io_uring_buf_recycle(c->thread, c->rbuf_bid);
+        c->rbuf_provided = false;
+    } else {
+        do_cache_free(c->thread->rbuf_cache, c->rbuf);
+    }
 
     c->rcurr = c->rbuf = tmp;
     c->rsize = size;
@@ -509,7 +534,10 @@ static const char *prot_text(enum protocol prot) {
 void conn_close_idle(conn *c) {
     if (settings.idle_timeout > 0 &&
         (current_time - c->last_cmd_time) > settings.idle_timeout) {
-        if (c->state != conn_new_cmd && c->state != conn_read) {
+        /* an idle io_uring connection sits in conn_waiting with a recv queued */
+        bool idle_uring = conn_uses_io_uring(c) && c->state == conn_waiting &&
+                          !c->io_send_inflight;
+        if (c->state != conn_new_cmd && c->state != conn_read && !idle_uring) {
             if (settings.verbose > 1)
                 fprintf(stderr,
                     "fd %d wants to timeout, but isn't in read state", c->sfd);
@@ -544,6 +572,28 @@ static void _conn_event_readd(conn *c) {
 /* bring conn back from a sidethread. could have had its event base moved. */
 void conn_worker_readd(conn *c) {
     assert(c->resps_suspended == 0); // TODO: remove assert.
+
+    if (conn_uses_io_uring(c)) {
+        /* No libevent event to restore: run the state machine, which queues
+         * whatever the connection waits for next. */
+        switch (c->state) {
+            case conn_closing:
+                break;
+            case conn_io_pending:
+            case conn_io_queue:
+                conn_set_state(c, conn_io_resume);
+                break;
+            case conn_write:
+            case conn_mwrite:
+            case conn_read:
+            case conn_parse_cmd:
+                return;
+            default:
+                conn_set_state(c, conn_new_cmd);
+        }
+        drive_machine(c);
+        return;
+    }
 
     switch (c->state) {
         case conn_closing:
@@ -714,6 +764,15 @@ conn *conn_new(const int sfd, enum conn_states init_state,
     }
 
     c->state = init_state;
+    /* io_gen is kept across reuse of the conn object on purpose */
+    c->io_in_kind = IOU_IN_NONE;
+    c->io_send_inflight = false;
+    c->io_send_quiet = false;
+    c->io_send_short = false;
+    c->io_send_wait = false;
+    c->io_rx_ready = false;
+    c->io_big_reads = 0;
+    c->rbuf_provided = false;
     c->rlbytes = 0;
     c->cmd = -1;
     c->rbytes = 0;
@@ -883,7 +942,9 @@ static void conn_close(conn *c) {
     }
 
     /* delete the event, the socket and the conn */
-    if (!settings.use_io_uring) {
+    if (conn_uses_io_uring(c)) {
+        conn_io_uring_detach(c);
+    } else {
         event_del(&c->event);
     }
 
@@ -2505,6 +2566,16 @@ static enum try_read_result try_read_network(conn *c) {
 static bool update_event(conn *c, const int new_flags) {
     assert(c != NULL);
 
+    if (conn_uses_io_uring(c)) {
+        /* No libevent event behind these connections. Ask the ring for
+         * one readiness notification instead; its completion runs the state
+         * machine again, like the libevent callback would. */
+        if (c->io_in_kind == IOU_IN_NONE && (new_flags & (EV_READ | EV_WRITE))) {
+            conn_io_uring_arm_poll(c, (new_flags & EV_WRITE) ? POLLOUT : POLLIN);
+        }
+        return true;
+    }
+
     struct event_base *base = c->event.ev_base;
     if (c->ev_flags == new_flags)
         return true;
@@ -2967,175 +3038,394 @@ static int read_into_chunked_item(conn *c) {
     return total;
 }
 
-static void recv_complete(struct io_uring_op_ctx *op, int res, unsigned int cqe_flags)
-{
-    conn *c = op->c;
-    int buf_id = -1;
+/*
+ * io_uring side of a connection.
+ *
+ * Every SQE of a connection carries the conn pointer, the kind of operation
+ * and the connection's generation in its user_data. The generation is bumped
+ * when the connection is closed, so a completion that arrives after the
+ * close (or after the conn object was reused for a new socket) is recognised
+ * and dropped.
+ */
+#define IOU_PTR_MASK 0x0000FFFFFFFFFFFCULL
 
-    if (settings.verbose) fprintf(stderr, "DEBUG: recv_complete fd=%d res=%d flags=0x%x state=%d\n",
-            c->sfd, res, cqe_flags, c->state);
+static inline uint64_t conn_io_uring_tag(conn *c, unsigned int kind) {
+    assert((((uintptr_t)c) & ~IOU_PTR_MASK) == 0);
+    return ((uint64_t)c->io_gen << 48) | (uint64_t)(uintptr_t)c | kind;
+}
 
-    // Extract buffer ID from CQE flags if using provided buffers
-    if (op->using_provided_buf && (cqe_flags & IORING_CQE_F_BUFFER)) {
-        buf_id = cqe_flags >> IORING_CQE_BUFFER_SHIFT;
-        c->thread->buf_selected++;
+/* Wait for the next request. The kernel picks a provided buffer when data
+ * arrives, so the connection holds no read buffer while it is idle. */
+static void conn_io_uring_arm_recv(conn *c) {
+    LIBEVENT_THREAD *t = c->thread;
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+    io_uring_prep_recv(sqe, c->sfd, NULL, IO_URING_REGISTERED_BUFFER_SIZE, 0);
+    sqe->flags |= IOSQE_BUFFER_SELECT;
+    sqe->buf_group = t->io_uring_bgid;
+    io_uring_sqe_set_data64(sqe, conn_io_uring_tag(c, IOU_OP_IN));
+    c->io_in_kind = IOU_IN_RECV_SEL;
+}
+
+/* Read the rest of an item's value straight into the item. MSG_WAITALL makes
+ * the kernel keep going until all of it has arrived: one completion for the
+ * whole value however many segments it takes. */
+static void conn_io_uring_arm_recv_item(conn *c, void *buf, size_t len) {
+    LIBEVENT_THREAD *t = c->thread;
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+    if (t->fixed_bufs_registered) {
+        /* slab memory is registered as fixed buffer 0 (DMA offload kernels) */
+        io_uring_prep_read_fixed(sqe, c->sfd, buf, len, 0, 0);
+    } else {
+        io_uring_prep_recv(sqe, c->sfd, buf, len, MSG_WAITALL);
     }
+    io_uring_sqe_set_data64(sqe, conn_io_uring_tag(c, IOU_OP_IN));
+    c->io_in_kind = IOU_IN_RECV_DIRECT;
+}
 
-    //res > 0 means we read data, that means we should go to
-    //conn_parse_cmd state
-    if (res > 0) {
-        // If using provided buffers, copy data from provided buffer to connection buffer
-        if (buf_id >= 0 && settings.use_io_uring_registered_buffers) {
-            char *provided_buf = io_uring_buf_get_ptr(c->thread, buf_id);
+/* One-shot readiness notification, for the paths that still read or write
+ * with plain non-blocking syscalls. */
+static void conn_io_uring_arm_poll(conn *c, short mask) {
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(c->thread);
+    io_uring_prep_poll_add(sqe, c->sfd, mask);
+    io_uring_sqe_set_data64(sqe, conn_io_uring_tag(c, IOU_OP_IN));
+    c->io_in_kind = IOU_IN_POLL;
+}
 
-            if (c->state == conn_nread) {
-                // For conn_nread, copy to ritem
-                if (c->rcurr == c->ritem) {
-                    c->rcurr += res;
-                }
-                memcpy(c->ritem, provided_buf, res);
-                c->ritem += res;
-                c->rlbytes -= res;
-            } else {
-                // For other states, copy to rbuf
-                size_t space_available = c->rsize - c->rbytes;
-                size_t copy_bytes = res < space_available ? res : space_available;
-                memcpy(c->rcurr + c->rbytes, provided_buf, copy_bytes);
-                c->rbytes += copy_bytes;
-                conn_set_state(c, conn_parse_cmd);
+/* Queue the pending responses as one sendmsg. Returns false if there was
+ * nothing to send.
+ *
+ * The usual case is a "quiet" send (see thread.c): it does not wait for
+ * socket space and reports back only if it could not send everything. The
+ * recv for the next request is queued right behind it, so one io_uring_enter()
+ * sends the response and sleeps until the next request arrives. The send is
+ * accounted when the thread comes back, in conn_io_uring_settle_quiet().
+ *
+ * Otherwise (the connection has more input to work on, the previous send
+ * fell short, it is to be closed after this write) the send reports its
+ * completion, and with MSG_WAITALL the kernel finishes a send that does not
+ * fit the socket buffer as space frees up. */
+static bool conn_io_uring_queue_send(conn *c) {
+    LIBEVENT_THREAD *t = c->thread;
+    /* Make room first: a flush later on would hand the scratch iovecs of this
+     * send to somebody else. Room for the send and the recv behind it. */
+    if (t->io_iov_used + IOV_MAX > IO_URING_IOV_ARENA || io_uring_sq_space_left(t->ring) < 2) {
+        thread_io_uring_flush(t);
+    }
+    struct iovec *iovs = &t->io_iovs[t->io_iov_used];
+    int iovused = _transmit_pre(c, iovs, 0, false);
+    if (iovused == 0) {
+        return false;
+    }
+    t->io_iov_used += iovused;
+
+    size_t total = 0;
+    for (int x = 0; x < iovused; x++) {
+        total += iovs[x].iov_len;
+    }
+    memset(&c->io_msg, 0, sizeof(c->io_msg));
+    c->io_msg.msg_iov = iovs;
+    c->io_msg.msg_iovlen = iovused;
+
+    /* Quiet only if nothing has to happen for this connection until its next
+     * request: all its input is consumed, this sendmsg carries every pending
+     * response, and the next recv can be queued now. */
+    bool quiet = t->io_quiet_ok &&
+                 (t->io_quiet_mode == 1 ||
+                  (t->io_quiet_mode == 2 && t->io_last_batch <= IO_URING_QUIET_MAX_BATCH)) &&
+                 !c->io_send_wait && !c->close_after_write &&
+                 c->rbytes == 0 && !c->io_rx_ready && t->buf_ring != NULL &&
+                 c->io_big_reads < IO_URING_BIG_CLASSIC &&
+                 iovused < IOV_MAX - 16 && total <= INT_MAX &&
+                 (c->io_in_kind == IOU_IN_NONE || c->io_in_kind == IOU_IN_RECV_SEL);
+
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+    io_uring_prep_sendmsg(sqe, c->sfd, &c->io_msg,
+                          MSG_NOSIGNAL | MSG_WAITALL | (quiet ? MSG_DONTWAIT : 0));
+    io_uring_sqe_set_data64(sqe, conn_io_uring_tag(c, IOU_OP_SEND));
+    c->io_send_inflight = true;
+    c->io_send_quiet = quiet;
+    c->io_send_short = false;
+    c->io_send_wait = false;
+    c->io_send_len = total;
+    if (quiet) {
+        sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
+        if (t->io_nquiet == t->io_quiet_cap) {
+            struct io_quiet_ent *n = realloc(t->io_quiet, sizeof(*n) * t->io_quiet_cap * 2);
+            if (n == NULL) {
+                fprintf(stderr, "Failed to grow the io_uring quiet send list\n");
+                abort();
             }
+            t->io_quiet = n;
+            t->io_quiet_cap *= 2;
+        }
+        t->io_quiet[t->io_nquiet].c = c;
+        t->io_quiet[t->io_nquiet].gen = c->io_gen;
+        t->io_nquiet++;
+        if (c->io_in_kind == IOU_IN_NONE) {
+            conn_io_uring_arm_recv(c);
+        }
+    }
+    return true;
+}
 
-            // Recycle the provided buffer back to the ring
-            io_uring_buf_recycle(c->thread, buf_id);
+/* The worker stops watching this connection's socket: a side thread (logger,
+ * crawler) takes it over. */
+void conn_stop_watching(conn *c) {
+    if (conn_uses_io_uring(c)) {
+        conn_io_uring_detach(c);
+    } else {
+        event_del(&c->event);
+    }
+}
 
-            if (settings.verbose > 2) {
-                fprintf(stderr, "Copied %d bytes from provided buffer %d to connection buffer\n",
-                        res, buf_id);
+/* Forget everything outstanding for this connection: called when it is closed
+ * or handed to another thread. */
+static void conn_io_uring_detach(conn *c) {
+    LIBEVENT_THREAD *t = c->thread;
+    /* Only the worker that owns the ring may queue to it. conn_close_all()
+     * runs on the main thread at shutdown, when the ring is about to go. */
+    if (t->ring != NULL && pthread_equal(pthread_self(), t->thread_id) &&
+        (c->io_in_kind != IOU_IN_NONE || c->io_send_inflight))
+    {
+        if (c->io_in_kind != IOU_IN_NONE) {
+            struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+            io_uring_prep_cancel64(sqe, conn_io_uring_tag(c, IOU_OP_IN), 0);
+            io_uring_sqe_set_data64(sqe, (IOU_AUX_IGNORE << 2) | IOU_OP_AUX);
+        }
+        if (c->io_send_inflight) {
+            struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+            io_uring_prep_cancel64(sqe, conn_io_uring_tag(c, IOU_OP_SEND), 0);
+            io_uring_sqe_set_data64(sqe, (IOU_AUX_IGNORE << 2) | IOU_OP_AUX);
+        }
+        /* The caller is about to close the socket or give it away. An SQE of
+         * this connection that is still only queued names the socket by its
+         * fd number: once the number is reused it would act on some other
+         * connection. Submit them, and their cancels, while the number is
+         * still ours. */
+        thread_io_uring_flush(t);
+    }
+    if (c->io_rx_ready) {
+        /* a recv result nobody will consume: give its buffer back */
+        if (c->io_rx_bid >= 0) {
+            io_uring_buf_recycle(t, c->io_rx_bid);
+        }
+        c->io_rx_ready = false;
+    }
+    c->io_in_kind = IOU_IN_NONE;
+    c->io_send_inflight = false;
+    c->io_send_quiet = false;
+    c->io_gen++;
+}
+
+/* A sendmsg finished. */
+static void conn_io_uring_send_done(conn *c, int res) {
+    c->io_send_inflight = false;
+    c->io_send_quiet = false;
+    /* Short, or nothing at all: the socket buffer is full (or an error
+     * occurred that the next send reports). The rest waits for space. */
+    c->io_send_wait = res == -EAGAIN || (res >= 0 && (size_t)res < c->io_send_len);
+    if (res < 0) {
+        if (res == -EAGAIN || res == -EINTR) {
+            /* nothing went out, try again */
+            if (conn_io_uring_queue_send(c)) {
+                return;
             }
         } else {
-            // Regular recv path (no provided buffers)
-            if (c->state == conn_nread) {
-                if (c->rcurr == c->ritem) {
-                    c->rcurr += res;
-                }
-                c->ritem += res;
-                c->rlbytes -= res;
-            } else {
-                c->rbytes += res;
-                conn_set_state(c, conn_parse_cmd);
-            }
-        }
-
-        if (settings.verbose > 2) {
-            const char *state = state_text(c->state);
-            fprintf(stderr, "Received %d bytes on fd %d, remain %d, state %s\n", res, c->sfd, c->rlbytes, state);
-        }
-    } else if (res == 0) {           /* peer closed cleanly */
-        // Recycle provided buffer if it was allocated
-        if (buf_id >= 0 && settings.use_io_uring_registered_buffers) {
-            io_uring_buf_recycle(c->thread, buf_id);
-        }
-        c->close_reason = NORMAL_CLOSE;
-        conn_set_state(c, conn_closing);
-    } else {                         /* res < 0  ⇒  -errno   */
-        // Recycle provided buffer if it was allocated (note: on error, buffer may not have been selected)
-        if (buf_id >= 0 && settings.use_io_uring_registered_buffers) {
-            io_uring_buf_recycle(c->thread, buf_id);
-        }
-        errno = -res;
-
-        // Log error details for debugging
-        if (settings.verbose > 0) {
-            fprintf(stderr, "recv error on fd %d: %s (%d), buf_id=%d, using_provided_buf=%d, "
-                    "selected=%lu recycled=%lu diff=%ld\n",
-                    c->sfd, strerror(-res), -res, buf_id, op->using_provided_buf,
-                    c->thread->buf_selected, c->thread->buf_recycled,
-                    (long)(c->thread->buf_selected - c->thread->buf_recycled));
-        }
-
-        // Handle buffer exhaustion: re-queue recv instead of closing
-        if (-res == ENOBUFS && op->using_provided_buf) {
             if (settings.verbose > 0) {
-                fprintf(stderr, "No provided buffers available on fd %d, re-queuing recv\n", c->sfd);
+                fprintf(stderr, "Failed to write to fd %d: %s\n", c->sfd, strerror(-res));
             }
-            do_cache_free(c->thread->io_uring_cache, op);
-            queue_recv(c, NULL, 0);
-            return;
+            conn_set_state(c, conn_closing);
         }
-
-        conn_set_state(c, conn_closing);
+    } else {
+        pthread_mutex_lock(&c->thread->stats.mutex);
+        c->thread->stats.bytes_written += res;
+        pthread_mutex_unlock(&c->thread->stats.mutex);
+        // Decrement any partial IOV's and complete any finished resp's.
+        _transmit_post(c, res);
+        if (c->resp_head) {
+            /* more than one sendmsg worth of responses, or a short send */
+            if (conn_io_uring_queue_send(c)) {
+                return;
+            }
+        }
     }
-
-    if (c) {
-        do_cache_free(c->thread->io_uring_cache, op);
+    if (c->state == conn_mwrite && c->resp_head == NULL) {
+        // Free up IO wraps and any half-uploaded items.
+        conn_release_items(c);
+        conn_set_state(c, conn_new_cmd);
+        if (c->close_after_write) {
+            conn_set_state(c, conn_closing);
+        }
     }
     drive_machine(c);
 }
 
-
-void queue_recv(conn *c, void* buf, size_t len)
-{
-    if (settings.verbose) fprintf(stderr, "DEBUG: queue_recv fd=%d buf=%p len=%zu state=%d\n",
-            c->sfd, buf, len, c->state);
-    //todo make this a thread local allocator like rbuf_cache
-    struct io_uring_op_ctx *op = do_cache_alloc(c->thread->io_uring_cache);
-    if (!op) {
-        fprintf(stderr, "Failed to allocate io_uring_op_ctx for recv operation.\n");
-        exit(EXIT_FAILURE);
-    }
-    op->c = c;
-    op->type = OP_RECV;
-    op->handler = recv_complete;
-    op->using_provided_buf = false;  // Default: not using provided buffers
-
-    struct io_uring_sqe *sqe =
-        io_uring_get_sqe(c->thread->ring);  /* ring is per worker */
-
-    if (buf == NULL) {
-        rbuf_alloc(c); /* ensure rbuf is allocated */
-
-        /* If we have unconsumed data and rcurr is not at the start of the buffer,
-         * move the unconsumed data to the beginning to make room for new data */
-        if (c->rbytes > 0 && c->rcurr != c->rbuf) {
-            memmove(c->rbuf, c->rcurr, c->rbytes);
-            c->rcurr = c->rbuf;
+/* Keep the score of how often this connection's reads fill a whole buffer,
+ * see IO_URING_BIG_STEP. */
+static inline void conn_io_uring_score_read(conn *c, bool big) {
+    if (big) {
+        c->io_big_reads += IO_URING_BIG_STEP;
+        if (c->io_big_reads > IO_URING_BIG_MAX) {
+            c->io_big_reads = IO_URING_BIG_MAX;
         }
+    } else if (c->io_big_reads > 0) {
+        c->io_big_reads--;
+    }
+}
 
-        /* Calculate how much space is available in the buffer.
-         * We read into the buffer starting after any unconsumed bytes */
-        size_t space_available = c->rsize - c->rbytes;
-        len = space_available;
+/* Result of a recv that waited for the next request. Returns false if the
+ * connection is waiting again and the state machine has nothing to do. */
+static bool conn_io_uring_take_rx(conn *c, int res, int bid) {
+    LIBEVENT_THREAD *t = c->thread;
+    if (res > 0 && bid >= 0 && c->rbuf == NULL) {
+        pthread_mutex_lock(&t->stats.mutex);
+        t->stats.bytes_read += res;
+        pthread_mutex_unlock(&t->stats.mutex);
+        conn_io_uring_score_read(c, res == IO_URING_REGISTERED_BUFFER_SIZE);
+        /* The provided buffer becomes the connection's read buffer and is
+         * parsed in place. It goes back to the ring when the connection has
+         * consumed it, see rbuf_release(). */
+        c->rbuf = c->rcurr = io_uring_buf_get_ptr(t, bid);
+        c->rsize = IO_URING_REGISTERED_BUFFER_SIZE;
+        c->rbytes = res;
+        c->rbuf_provided = true;
+        c->rbuf_bid = bid;
+        conn_set_state(c, conn_parse_cmd);
+        return true;
+    }
+    if (bid >= 0) {
+        io_uring_buf_recycle(t, bid);
+    }
+    if (res > 0) {
+        /* cannot happen: the recv is only queued with no input buffered */
+        assert(false);
+        conn_set_state(c, conn_closing);
+    } else if (res == 0) {
+        c->close_reason = NORMAL_CLOSE;
+        conn_set_state(c, conn_closing);
+    } else if (res == -ENOBUFS) {
+        /* The buffer ring ran dry. Wait for the socket to be readable and
+         * read it into a buffer from the cache. */
+        conn_io_uring_arm_poll(c, POLLIN);
+        return false;
+    } else if (res != -EAGAIN && res != -EINTR) {
+        conn_set_state(c, conn_closing);
+    }
+    /* EAGAIN/EINTR: conn_waiting arms the recv again */
+    return true;
+}
 
-        // Use provided buffers if enabled
-        if (settings.use_io_uring_registered_buffers && c->thread->buf_ring) {
-            // Use provided buffers: kernel selects buffer from ring
-            // Limit recv size to available space in connection buffer to avoid data loss
-            size_t max_recv = space_available < IO_URING_REGISTERED_BUFFER_SIZE
-                              ? space_available : IO_URING_REGISTERED_BUFFER_SIZE;
-            op->using_provided_buf = true;
-            io_uring_prep_recv(sqe, c->sfd, NULL, max_recv, 0);
-            sqe->flags |= IOSQE_BUFFER_SELECT;
-            sqe->buf_group = c->thread->io_uring_bgid;
-            if (settings.verbose > 2) {
-                fprintf(stderr, "Queued recv with provided buffers on fd %d, bgid %d, max_recv %zu\n",
-                        c->sfd, c->thread->io_uring_bgid, max_recv);
+/* Called when the worker comes back from io_uring_enter(), before it looks
+ * at the completions. Everything queued has been submitted and a quiet send
+ * finishes during submission, so by now each one either has a completion on
+ * the ring (it fell short) or it sent everything. Account the latter. */
+void conn_io_uring_settle_quiet(LIBEVENT_THREAD *t) {
+    struct io_uring_cqe *cqe;
+    unsigned int head;
+
+    if (t->io_nquiet == 0) {
+        return;
+    }
+    /* With completions parked in the overflow list not all of them are
+     * visible. Decide next time round. */
+    if (io_uring_cq_has_overflow(t->ring)) {
+        return;
+    }
+    io_uring_for_each_cqe(t->ring, head, cqe) {
+        uint64_t ud = cqe->user_data;
+        if ((ud & 3) != IOU_OP_SEND) {
+            continue;
+        }
+        conn *c = (conn *)(uintptr_t)(ud & IOU_PTR_MASK);
+        if ((uint16_t)(ud >> 48) == c->io_gen && c->io_send_inflight && c->io_send_quiet) {
+            c->io_send_short = true;
+        }
+    }
+    int n = t->io_nquiet;
+    t->io_nquiet = 0;
+    for (int x = 0; x < n; x++) {
+        conn *c = t->io_quiet[x].c;
+        if (t->io_quiet[x].gen != c->io_gen || !c->io_send_inflight || !c->io_send_quiet) {
+            continue; /* closed since, or listed twice */
+        }
+        c->io_send_quiet = false;
+        if (c->io_send_short) {
+            continue; /* its completion is handled with the others */
+        }
+        conn_io_uring_send_done(c, (int)c->io_send_len);
+    }
+}
+
+/* Completion of one of a connection's SQEs. */
+void conn_io_uring_complete(LIBEVENT_THREAD *t, uint64_t user_data, int res, unsigned int cqe_flags) {
+    conn *c = (conn *)(uintptr_t)(user_data & IOU_PTR_MASK);
+    int bid = (cqe_flags & IORING_CQE_F_BUFFER) ? (int)(cqe_flags >> IORING_CQE_BUFFER_SHIFT) : -1;
+
+    if ((uint16_t)(user_data >> 48) != c->io_gen) {
+        /* queued by a connection that has been closed since */
+        if (bid >= 0) {
+            io_uring_buf_recycle(t, bid);
+        }
+        return;
+    }
+
+    if ((user_data & 3) == IOU_OP_SEND) {
+        conn_io_uring_send_done(c, res);
+        return;
+    }
+
+    uint8_t kind = c->io_in_kind;
+    c->io_in_kind = IOU_IN_NONE;
+    switch (kind) {
+    case IOU_IN_RECV_SEL:
+        if (bid >= 0) {
+            t->buf_selected++;
+        }
+        if (c->io_send_inflight) {
+            /* The recv was queued behind a send that is still going on (it
+             * fell short). Keep the result; conn_waiting picks it up once
+             * the responses are out. */
+            c->io_rx_ready = true;
+            c->io_rx_res = res;
+            c->io_rx_bid = bid;
+            return;
+        }
+        if (!conn_io_uring_take_rx(c, res, bid)) {
+            return;
+        }
+        break;
+
+    case IOU_IN_RECV_DIRECT:
+        if (res > 0) {
+            pthread_mutex_lock(&t->stats.mutex);
+            t->stats.bytes_read += res;
+            pthread_mutex_unlock(&t->stats.mutex);
+            if (c->rcurr == c->ritem) {
+                c->rcurr += res;
             }
-        } else {
-            io_uring_prep_recv(sqe, c->sfd, c->rcurr + c->rbytes, space_available, 0);
+            c->ritem += res;
+            c->rlbytes -= res;
+        } else if (res == 0) {
+            c->close_reason = NORMAL_CLOSE;
+            conn_set_state(c, conn_closing);
+        } else if (res != -EAGAIN && res != -EINTR) {
+            conn_set_state(c, conn_closing);
         }
-    } else {
-        /* Reading value data directly into an item buffer.
-         * Use IORING_OP_READ_FIXED if slab memory is registered as a
-         * fixed buffer, enabling DMA offload for the copy.
-         */
-        if (c->thread->fixed_bufs_registered) {
-            io_uring_prep_read_fixed(sqe, c->sfd, buf, len, 0, 0);
-        } else {
-            io_uring_prep_recv(sqe, c->sfd, buf, len, 0);
-        }
-    }
+        /* conn_nread asks for whatever is still missing */
+        break;
 
-    io_uring_sqe_set_data(sqe, op);          /* attaches context  */
+    case IOU_IN_POLL:
+        /* Readable or writable: carry on with the classic non-blocking
+         * path. A connection waiting for a request reads it now. */
+        if (c->state == conn_waiting) {
+            conn_set_state(c, conn_read);
+        }
+        break;
+
+    default:
+        return;
+    }
+    drive_machine(c);
 }
 
 
@@ -3237,26 +3527,43 @@ void drive_machine(conn *c) {
             break;
 
         case conn_waiting:
-            if (settings.verbose) fprintf(stderr, "DEBUG: conn_waiting fd=%d\n", c->sfd);
             rbuf_release(c);
-            if (settings.use_io_uring) {
-                // If we use io_uring, we can queue a recv operation.
-                queue_recv(c, NULL, 0);
-            } else {
-                // Otherwise, we need to update the event to read.
-                if (!update_event(c, EV_READ | EV_PERSIST)) {
-                    if (settings.verbose > 0)
-                        fprintf(stderr, "Couldn't update event\n");
-                    conn_set_state(c, conn_closing);
+            if (conn_uses_io_uring(c)) {
+                /* Stay in conn_waiting until the ring reports input. With
+                 * nothing buffered the kernel picks a provided buffer for
+                 * the next request; a partly received command keeps its
+                 * buffer and is completed by the classic read path. */
+                if (c->io_rx_ready) {
+                    /* the next request arrived while the send was in flight */
+                    c->io_rx_ready = false;
+                    if (!conn_io_uring_take_rx(c, c->io_rx_res, c->io_rx_bid)) {
+                        stop = true;
+                    }
                     break;
                 }
-                conn_set_state(c, conn_read);
+                if (c->io_in_kind == IOU_IN_NONE) {
+                    if (c->rbytes == 0 && c->thread->buf_ring != NULL &&
+                        c->io_big_reads < IO_URING_BIG_CLASSIC) {
+                        conn_io_uring_arm_recv(c);
+                    } else {
+                        conn_io_uring_arm_poll(c, POLLIN);
+                    }
+                }
+                stop = true;
+                break;
             }
+            if (!update_event(c, EV_READ | EV_PERSIST)) {
+                if (settings.verbose > 0)
+                    fprintf(stderr, "Couldn't update event\n");
+                conn_set_state(c, conn_closing);
+                break;
+            }
+
+            conn_set_state(c, conn_read);
             stop = true;
             break;
 
         case conn_read:
-            assert(settings.use_io_uring == false);
             if (!IS_UDP(c->transport)) {
                 // Assign a read buffer if necessary.
                 if (!rbuf_alloc(c)) {
@@ -3264,7 +3571,11 @@ void drive_machine(conn *c) {
                     conn_set_state(c, conn_closing);
                     break;
                 }
+                int had = c->rbytes;
                 res = try_read_network(c);
+                if (c->io_big_reads > 0 && c->rbytes != had) {
+                    conn_io_uring_score_read(c, c->rbytes - had >= READ_BUFFER_SIZE);
+                }
             } else {
                 // UDP connections always have a static buffer.
                 res = try_read_udp(c);
@@ -3310,6 +3621,13 @@ void drive_machine(conn *c) {
             } else if (c->resp_head) {
                 // flush response pipe on yield.
                 conn_set_state(c, conn_mwrite);
+                if (conn_uses_io_uring(c)) {
+                    /* The send goes through the ring and the connection
+                     * carries on when it completes: that is the yield. */
+                    pthread_mutex_lock(&c->thread->stats.mutex);
+                    c->thread->stats.conn_yields++;
+                    pthread_mutex_unlock(&c->thread->stats.mutex);
+                }
             } else {
                 pthread_mutex_lock(&c->thread->stats.mutex);
                 c->thread->stats.conn_yields++;
@@ -3360,14 +3678,6 @@ void drive_machine(conn *c) {
                         break;
                     }
                 }
-                if (settings.use_io_uring) {
-		    if (settings.verbose > 2) {
-	                 fprintf(stderr, "queieng recv for %d\n", c->rlbytes);
-		    }
-                    queue_recv(c, c->ritem, c->rlbytes);
-                    stop = true;
-                    break;
-                }
                 /*  now try reading from the socket */
                 res = c->read(c, c->ritem, c->rlbytes);
                 if (res > 0) {
@@ -3394,6 +3704,16 @@ void drive_machine(conn *c) {
             }
 
             if (res == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (conn_uses_io_uring(c) && c->io_in_kind == IOU_IN_NONE &&
+                    (c->item_malloced || ((((item *)c->item)->it_flags & ITEM_CHUNKED) == 0))) {
+                    /* The rest of the value has not arrived yet (what was
+                     * in the socket has just been read above). Have the
+                     * ring deliver it straight into the item, as one
+                     * completion when all of it is there. */
+                    conn_io_uring_arm_recv_item(c, c->ritem, c->rlbytes);
+                    stop = true;
+                    break;
+                }
                 if (!update_event(c, EV_READ | EV_PERSIST)) {
                     if (settings.verbose > 0)
                         fprintf(stderr, "Couldn't update event\n");
@@ -3494,6 +3814,27 @@ void drive_machine(conn *c) {
                 break;
             }
 
+            if (conn_uses_io_uring(c)) {
+                /* The send goes out with the worker's next io_uring_enter();
+                 * its completion moves the connection on. */
+                if (c->io_send_inflight || conn_io_uring_queue_send(c)) {
+                    stop = true;
+                    break;
+                }
+                /* only noreply responses: nothing to put on the wire */
+                _transmit_post(c, 0);
+                if (c->state == conn_mwrite) {
+                    conn_release_items(c);
+                    conn_set_state(c, conn_new_cmd);
+                    if (c->close_after_write) {
+                        conn_set_state(c, conn_closing);
+                    }
+                } else {
+                    conn_set_state(c, conn_closing);
+                }
+                break;
+            }
+
             switch (!IS_UDP(c->transport) ? transmit(c) : transmit_udp(c)) {
             case TRANSMIT_COMPLETE:
                 if (c->state == conn_mwrite) {
@@ -3540,7 +3881,9 @@ void drive_machine(conn *c) {
             break;
         case conn_io_queue:
             /* Woke up while waiting for an async return, but not ready. */
-            event_del(&c->event);
+            if (!conn_uses_io_uring(c)) {
+                event_del(&c->event);
+            }
             conn_set_state(c, conn_io_pending);
             stop = true;
             break;
@@ -4240,6 +4583,15 @@ static void usage(void) {
     printf("-I, --max-item-size=<num> adjusts max item size\n"
            "                          (default: %dm, min: %dk, max: %dm)\n",
            settings.item_size_max/ (1 << 20), ITEM_SIZE_MAX_LOWER_LIMIT / (1 << 10),  ITEM_SIZE_MAX_UPPER_LIMIT / (1 << 20));
+    printf("-O, --enable-io-uring     serve client connections through io_uring instead of\n"
+           "                          epoll (TCP and unix sockets; not with UDP, TLS or the proxy)\n");
+    printf("-Q, --io-uring-depth=<num> io_uring submission queue size per worker thread,\n"
+           "                          a power of two (default: %d)\n", settings.io_uring_depth);
+    printf("-H, --io-uring-buffer-count=<num> io_uring read buffers per worker thread,\n"
+           "                          %d bytes each (default: %d)\n",
+           IO_URING_REGISTERED_BUFFER_SIZE, settings.io_uring_buf_count);
+    printf("-G, --enable-io-uring-registered-buffers accepted for compatibility: io_uring\n"
+           "                          always reads into kernel-selected buffers now\n");
 #ifdef ENABLE_SASL
     printf("-S, --enable-sasl         turn on Sasl authentication\n");
 #endif
@@ -6008,6 +6360,24 @@ int main (int argc, char **argv) {
     if (settings.use_io_uring_registered_buffers && !settings.use_io_uring) {
         fprintf(stderr, "ERROR: io_uring registered buffers require io_uring to be enabled (-O flag).\n");
         exit(EX_USAGE);
+    }
+    if (settings.use_io_uring) {
+        /* These still go through libevent or their own IO paths, which the
+         * io_uring worker loop does not run. */
+        const char *clash = NULL;
+        if (settings.udpport != 0) clash = "UDP (-U)";
+        if (settings.ssl_enabled) clash = "TLS (-Z)";
+#ifdef PROXY
+        if (settings.proxy_enabled) clash = "the proxy";
+#endif
+        if (clash) {
+            fprintf(stderr, "ERROR: io_uring (-O) cannot be combined with %s yet.\n", clash);
+            exit(EX_USAGE);
+        }
+        if (settings.io_uring_depth < 64 || (settings.io_uring_depth & (settings.io_uring_depth - 1)) != 0) {
+            fprintf(stderr, "ERROR: io_uring depth (-Q) must be a power of two, 64 or larger.\n");
+            exit(EX_USAGE);
+        }
     }
 
     if (udp_specified && settings.udpport != 0 && !tcp_specified) {

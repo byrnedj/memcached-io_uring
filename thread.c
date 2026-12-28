@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <linux/io_uring.h>
+#include <poll.h>
 #include <liburing.h>
 #include "queue.h"
 #include "tls.h"
@@ -107,10 +107,10 @@ static void cq_push(CQ *cq, CQ_ITEM *item);
 
 static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me);
 void memcached_thread_io_uring_cleanup(LIBEVENT_THREAD *me);
+static void worker_io_uring_loop(LIBEVENT_THREAD *me);
 
 static void thread_libevent_process(evutil_socket_t fd, short which, void *arg);
 static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg);
-static void thread_libevent_io_uring_process(evutil_socket_t fd, short which, void *arg);
 
 /* item_lock() must be held for an item before any modifications to either its
  * associated hash bucket, or the structure itself.
@@ -427,22 +427,6 @@ static void setup_thread_notify(LIBEVENT_THREAD *me, struct thread_notify *tn,
     }
 }
 
-static void setup_thread_io_uring_notify(LIBEVENT_THREAD *me,
-        void(*cb)(int, short, void *)) {
-
-    event_set(&me->io_uring_ev, me->io_uring_fd,
-              EV_READ | EV_PERSIST, cb, me);
-    event_base_set(me->base, &me->io_uring_ev);
-    event_add(&me->io_uring_ev, 0);
-    io_uring_register_eventfd(me->ring, me->io_uring_fd);
-    fprintf(stderr,
-        "[io_uring] thread %lu init: ring=%p eventfd=%d depth=%d\n",
-        (unsigned long)me->thread_id,
-        (void *)me->ring,
-        me->io_uring_fd,
-        settings.io_uring_depth);
-}
-
 /*
  * Set up a thread's information.
  */
@@ -462,9 +446,7 @@ static void setup_thread(LIBEVENT_THREAD *me) {
         fprintf(stderr, "Can't allocate event base\n");
         exit(1);
     }
-    if (settings.use_io_uring) {
-        setup_thread_io_uring_notify(me, thread_libevent_io_uring_process);
-    }
+    /* Listen for notifications from other threads */
     setup_thread_notify(me, &me->n, thread_libevent_process);
     setup_thread_notify(me, &me->ion, thread_libevent_ionotify);
     pthread_mutex_init(&me->ion_lock, NULL);
@@ -484,13 +466,10 @@ static void setup_thread(LIBEVENT_THREAD *me) {
 
 
     me->rbuf_cache = cache_create("rbuf", READ_BUFFER_SIZE, sizeof(char *));
-    me->io_uring_cache = cache_create("io_uring", sizeof(struct io_uring_op_ctx), sizeof(struct io_uring_op_ctx*));
-    if (me->rbuf_cache == NULL || me->io_uring_cache == NULL) {
-        fprintf(stderr, "Failed to create read buffer or io_uring op cache\n");
+    if (me->rbuf_cache == NULL) {
+        fprintf(stderr, "Failed to create read buffer cache\n");
         exit(EXIT_FAILURE);
     }
-    cache_set_limit(me->rbuf_cache, 4096);
-    cache_set_limit(me->io_uring_cache, 4096);
     // Note: we were cleanly passing in num_threads before, but this now
     // relies on settings globals too much.
     if (settings.read_buf_mem_limit) {
@@ -504,7 +483,6 @@ static void setup_thread(LIBEVENT_THREAD *me) {
     }
 
     me->io_cache = cache_create("io", sizeof(io_pending_t), sizeof(char*));
-    cache_set_limit(me->io_cache, 1024);
     if (me->io_cache == NULL) {
         fprintf(stderr, "Failed to create IO object cache\n");
         exit(EXIT_FAILURE);
@@ -556,28 +534,22 @@ static void *worker_libevent(void *arg) {
         drop_worker_privileges();
     }
 
+    if (settings.use_io_uring) {
+        /* The ring is created here, by the thread that will use it: a
+         * single-issuer ring only accepts submissions from its creator. */
+        memcached_thread_io_uring_init(me);
+    }
+
     register_thread_initialized();
-    while (!event_base_got_exit(me->base)) {
+    if (settings.use_io_uring) {
+        worker_io_uring_loop(me);
+    } else while (!event_base_got_exit(me->base)) {
         int ev_ret = event_base_loop(me->base,EVLOOP_ONCE);
         if (ev_ret < 0) {
             fprintf(stderr, "Event base loop returned error: %s\n",
                     evutil_socket_error_to_string(ev_ret));
             break;
         }
-	if (settings.use_io_uring) {
-            int ready = io_uring_sq_ready(me->ring);
-            if (ready > 0) {
-                if (settings.verbose > 2) {
-                    fprintf(stderr, "[io_uring] thread %lu ev ready events: %d\n",
-                            (unsigned long)me->thread_id, ready);
-                }
-                int ret = io_uring_submit(me->ring);
-                if (ret < 0) {
-                    fprintf(stderr, "[io_uring] thread %lu submit failed: %s\n",
-                            (unsigned long)me->thread_id, strerror(-ret));
-                }
-            }
-	}
         // Run IO queues after the event loop to catch things like
         // re-submissions from proxy callbacks.
         thread_io_queue_submit(me);
@@ -641,73 +613,11 @@ static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg)
  * Processes an incoming "connection event" item. This is called when
  * input arrives on the libevent wakeup pipe.
  */
-static void thread_libevent_io_uring_process(evutil_socket_t fd, short which, void *arg) {
-    LIBEVENT_THREAD *me = arg;
-    uint64_t ev_count = 0; // max number of events to loop through this run.
-    if (settings.verbose) fprintf(stderr, "DEBUG: io_uring_process fired thread=%lu fd=%d\n",
-            (unsigned long)me->thread_id, fd);
-    // NOTE: unlike pipe we aren't limiting the number of events per read.
-    // However we do limit the number of queue pulls to what the count was at
-    // the time of this function firing.
-    if (read(fd, &ev_count, sizeof(uint64_t)) != sizeof(uint64_t)) {
-        if (settings.verbose > 0)
-            fprintf(stderr, "Can't read from libevent pipe\n");
-        return;
-    }
-
-    struct io_uring_cqe *cqe;
-    unsigned head;
-    int i = 0;
-    io_uring_for_each_cqe(me->ring, head, cqe) {
-        struct io_uring_op_ctx *op = io_uring_cqe_get_data(cqe);
-        if (settings.verbose > 2) {
-            char *type = "unknown";
-            switch (op->type) {
-                case OP_RECV:
-                    type = "recv";
-                    break;
-                default:
-                    type = "unknown";
-                    break;
-            }
-            fprintf(stderr, "[io_uring] fd %d thread %lu processing event type: %s res=%d flags=0x%x\n",
-                    fd, (unsigned long)me->thread_id, type, cqe->res, cqe->flags);
-        }
-        op->handler(op, cqe->res, cqe->flags);
-        i++;
-    }
-    if (settings.verbose > 2) {
-        fprintf(stderr, "Worker for fd %d, %d, processed %d IO events\n", me->io_uring_fd, fd, i);
-    }
-    io_uring_cq_advance(me->ring, i);
-    int ready = io_uring_sq_ready(me->ring);
-    if (ready > 0) {
-        if (settings.verbose > 2) {
-            fprintf(stderr, "[io_uring] thread %lu evcb ready events: %d, processed %d\n",
-                    (unsigned long)me->thread_id, ready, i);
-        }
-        int ret = io_uring_submit(me->ring);
-        if (ret < 0) {
-            fprintf(stderr, "[io_uring] thread %lu submit failed: %s\n",
-                    (unsigned long)me->thread_id, strerror(-ret));
-        }
-    }
-    
-
-
-}
-
-/*
- * Processes an incoming "connection event" item. This is called when
- * input arrives on the libevent wakeup pipe.
- */
 static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) {
     LIBEVENT_THREAD *me = arg;
     CQ_ITEM *item;
     conn *c;
     uint64_t ev_count = 0; // max number of events to loop through this run.
-    if (settings.verbose) fprintf(stderr, "DEBUG: thread_libevent_process fired thread=%lu fd=%d\n",
-            (unsigned long)me->thread_id, fd);
 #ifdef HAVE_EVENTFD
     // NOTE: unlike pipe we aren't limiting the number of events per read.
     // However we do limit the number of queue pulls to what the count was at
@@ -734,12 +644,8 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
             return;
         }
 
-        if (settings.verbose) fprintf(stderr, "DEBUG: thread %lu processing queue item mode=%d\n",
-                (unsigned long)me->thread_id, item->mode);
         switch (item->mode) {
             case queue_new_conn:
-                if (settings.verbose) fprintf(stderr, "DEBUG: thread %lu conn_new sfd=%d\n",
-                        (unsigned long)me->thread_id, item->sfd);
                 c = conn_new(item->sfd, item->init_state, item->event_flags,
                                    item->read_buffer_size, item->transport,
                                    me->base, item->ssl, item->conntag, item->bproto,
@@ -762,24 +668,11 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                 } else {
                     c->thread = me;
 
-                    //at this point, the connection is fully initialized
-                    if (settings.use_io_uring) {
-                        assert(c->state == conn_new_cmd);
-                        //here we can prep recv the data
+                    /* With io_uring nothing watches the socket yet: run
+                     * the state machine once so it queues the first recv.
+                     * The worker loop submits it. */
+                    if (settings.use_io_uring && !IS_UDP(c->transport)) {
                         drive_machine(c);
-
-            		int ready = io_uring_sq_ready(me->ring);
-            		if (settings.verbose) fprintf(stderr, "DEBUG: thread %lu after drive_machine, sq_ready=%d\n",
-            		        (unsigned long)me->thread_id, ready);
-            		if (ready > 0) {
-            		    int ret = io_uring_submit(me->ring);
-            		    if (settings.verbose) fprintf(stderr, "DEBUG: thread %lu submit ret=%d\n",
-            		            (unsigned long)me->thread_id, ret);
-            		    if (ret < 0) {
-            		        fprintf(stderr, "[io_uring] thread %lu submit failed: %s\n",
-            		                (unsigned long)me->thread_id, strerror(-ret));
-            		    }
-                        }
                     }
 #ifdef TLS
                     if (settings.ssl_enabled && c->ssl != NULL) {
@@ -1222,102 +1115,293 @@ char *io_uring_buf_get_ptr(LIBEVENT_THREAD *t, int buf_id) {
     if (buf_id < 0 || buf_id >= t->io_uring_buf_count) {
         return NULL;
     }
-    return t->io_uring_buf_mem + (buf_id * IO_URING_REGISTERED_BUFFER_SIZE);
+    return t->io_uring_buf_mem + ((size_t)buf_id * IO_URING_REGISTERED_BUFFER_SIZE);
 }
 
 // Recycle a buffer back to the provided buffer ring
 void io_uring_buf_recycle(LIBEVENT_THREAD *t, int buf_id) {
-    if (buf_id < 0 || buf_id >= t->io_uring_buf_count || !t->buf_ring) {
-        return;
-    }
-
     char *buf_ptr = io_uring_buf_get_ptr(t, buf_id);
-    if (!buf_ptr) {
+    if (!buf_ptr || !t->buf_ring) {
         return;
     }
-
-    // Calculate ring mask (ring size is power of 2)
-    int ring_entries = t->io_uring_buf_count;
-    ring_entries--;
-    ring_entries |= ring_entries >> 1;
-    ring_entries |= ring_entries >> 2;
-    ring_entries |= ring_entries >> 4;
-    ring_entries |= ring_entries >> 8;
-    ring_entries |= ring_entries >> 16;
-    ring_entries++;
-
-    // Add buffer back to the ring and make it visible
-    unsigned short old_tail = t->buf_ring->tail;
-    int mask = io_uring_buf_ring_mask(ring_entries);
     io_uring_buf_ring_add(t->buf_ring, buf_ptr, IO_URING_REGISTERED_BUFFER_SIZE,
-                          buf_id, mask, 0);
+                          buf_id, t->io_uring_buf_mask, 0);
     io_uring_buf_ring_advance(t->buf_ring, 1);
     t->buf_recycled++;
+}
 
-    unsigned short new_tail = t->buf_ring->tail;
-    if (new_tail != (unsigned short)(old_tail + 1)) {
-        fprintf(stderr, "ERROR: tail did not increment! old=%u new=%u expected=%u\n",
-                old_tail, new_tail, (unsigned short)(old_tail + 1));
+/* Hand out an SQE, submitting what is queued if the submission ring is full. */
+struct io_uring_sqe *thread_io_uring_get_sqe(LIBEVENT_THREAD *t) {
+    struct io_uring_sqe *sqe = io_uring_get_sqe(t->ring);
+    if (sqe == NULL) {
+        thread_io_uring_flush(t);
+        sqe = io_uring_get_sqe(t->ring);
+        if (sqe == NULL) {
+            fprintf(stderr, "[io_uring] no free SQE after a submit\n");
+            abort();
+        }
+    }
+    return sqe;
+}
+
+/* Submit everything queued without waiting. The kernel copies msghdrs and
+ * iovecs while submitting, so the scratch iovecs are free again. */
+void thread_io_uring_flush(LIBEVENT_THREAD *t) {
+    int ret = io_uring_submit(t->ring);
+    if (ret < 0 && ret != -EINTR && ret != -EBUSY) {
+        fprintf(stderr, "[io_uring] thread %d submit failed: %s\n",
+                t->thread_baseid, strerror(-ret));
+    }
+    t->io_iov_used = 0;
+}
+
+/* A "quiet" send is a non-blocking sendmsg whose completion is posted only
+ * when it does not send everything: MSG_DONTWAIT makes it finish while it is
+ * being submitted, MSG_WAITALL turns a short send into a failure, and
+ * IOSQE_CQE_SKIP_SUCCESS suppresses the completion of a success. A response
+ * that fits the socket buffer, which is nearly all of them, then costs no
+ * completion and no extra trip through io_uring_enter().
+ *
+ * Check that this kernel behaves that way: a send that fits must be silent
+ * and one that does not fit must report how far it got. */
+static bool thread_io_uring_probe_quiet_send(struct io_uring *ring) {
+    int sv[2], sndbuf = 4096;
+    bool ok = false;
+    struct io_uring_cqe *cqe;
+    struct io_uring_sqe *sqe;
+    size_t big = 1024 * 1024;
+    char *buf;
+
+    if (!(ring->features & IORING_FEAT_CQE_SKIP)) return false;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == -1) return false;
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    buf = calloc(1, big);
+    if (buf == NULL) goto done;
+
+    if ((sqe = io_uring_get_sqe(ring)) == NULL) goto done;
+    io_uring_prep_send(sqe, sv[0], buf, 16, MSG_NOSIGNAL | MSG_DONTWAIT | MSG_WAITALL);
+    sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
+    io_uring_sqe_set_data64(sqe, 1);
+    io_uring_submit_and_get_events(ring);
+    if (io_uring_peek_cqe(ring, &cqe) == 0) {
+        io_uring_cqe_seen(ring, cqe);
+        goto done;                      /* a success was reported */
     }
 
-    if (settings.verbose > 1) {
-        fprintf(stderr, "Recycled buf %d at pos %d, tail %u->%u (sel=%lu rec=%lu inflight=%ld)\n",
-                buf_id, (old_tail & mask), old_tail, new_tail,
-                t->buf_selected, t->buf_recycled,
-                (long)(t->buf_selected - t->buf_recycled));
+    if ((sqe = io_uring_get_sqe(ring)) == NULL) goto done;
+    io_uring_prep_send(sqe, sv[0], buf, big, MSG_NOSIGNAL | MSG_DONTWAIT | MSG_WAITALL);
+    sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
+    io_uring_sqe_set_data64(sqe, 2);
+    io_uring_submit_and_get_events(ring);
+    if (io_uring_peek_cqe(ring, &cqe) == 0) {
+        ok = cqe->user_data == 2 && cqe->res < (int)big &&
+             (cqe->res > 0 || cqe->res == -EAGAIN);
+        io_uring_cqe_seen(ring, cqe);
+    }
+done:
+    free(buf);
+    close(sv[0]);
+    close(sv[1]);
+    return ok;
+}
+
+/* Watch one of the worker's notify fds through the ring. libevent still owns
+ * the fd and its callback; the ring only tells us when to run libevent. */
+static void thread_io_uring_watch_notify(LIBEVENT_THREAD *me, int fd) {
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(me);
+    io_uring_prep_poll_multishot(sqe, fd, POLLIN);
+    io_uring_sqe_set_data64(sqe, ((uint64_t)fd << 8) | (IOU_AUX_NOTIFY << 2) | IOU_OP_AUX);
+}
+
+#ifdef HAVE_EVENTFD
+#define NOTIFY_FD(tn) ((tn)->notify_event_fd)
+#else
+#define NOTIFY_FD(tn) ((tn)->notify_receive_fd)
+#endif
+
+/*
+ * Worker loop when io_uring is in use. One io_uring_enter() per iteration
+ * submits everything the previous iteration queued (sends, re-armed recvs)
+ * and waits for completions.
+ */
+static void worker_io_uring_loop(LIBEVENT_THREAD *me) {
+    struct io_uring *ring = me->ring;
+    struct io_uring_cqe *cqe;
+
+    thread_io_uring_watch_notify(me, NOTIFY_FD(&me->n));
+    thread_io_uring_watch_notify(me, NOTIFY_FD(&me->ion));
+
+    while (!event_base_got_exit(me->base)) {
+        /* A quiet send is only accounted (its items and response objects
+         * released) when this thread next comes back from the kernel. Make
+         * sure that happens soon even if no client has anything to say: one
+         * timeout, armed again at most once per period. */
+        if (me->io_nquiet > 0 && !me->io_settle_armed) {
+            struct io_uring_sqe *sqe = thread_io_uring_get_sqe(me);
+            me->io_settle_ts[0] = 0;
+            me->io_settle_ts[1] = IO_URING_SETTLE_MS * 1000000LL;
+            io_uring_prep_timeout(sqe, (struct __kernel_timespec *)me->io_settle_ts, 0, 0);
+            io_uring_sqe_set_data64(sqe, (IOU_AUX_SETTLE << 2) | IOU_OP_AUX);
+            me->io_settle_armed = true;
+        }
+
+        int ret = io_uring_submit_and_wait(ring, 1);
+        me->io_iov_used = 0;
+        if (ret < 0 && ret != -EINTR && ret != -EBUSY && ret != -ETIME) {
+            fprintf(stderr, "[io_uring] thread %d submit_and_wait failed: %s\n",
+                    me->thread_baseid, strerror(-ret));
+            break;
+        }
+
+        /* Sends first: a connection's send is accounted before its next
+         * request, which may be among the completions, is handled. */
+        conn_io_uring_settle_quiet(me);
+
+        unsigned int head;
+        unsigned int seen = 0;
+        bool run_libevent = false;
+        io_uring_for_each_cqe(ring, head, cqe) {
+            uint64_t ud = cqe->user_data;
+            seen++;
+            if ((ud & 3) == IOU_OP_AUX) {
+                unsigned int what = (ud >> 2) & 63;
+                if (what == IOU_AUX_NOTIFY) {
+                    run_libevent = true;
+                    if (!(cqe->flags & IORING_CQE_F_MORE)) {
+                        /* the multishot poll ended, arm it again */
+                        thread_io_uring_watch_notify(me, (int)(ud >> 8));
+                    }
+                } else if (what == IOU_AUX_SETTLE) {
+                    me->io_settle_armed = false;
+                }
+                continue;
+            }
+            conn_io_uring_complete(me, ud, cqe->res, cqe->flags);
+        }
+        io_uring_cq_advance(ring, seen);
+        me->io_last_batch = seen;
+
+        if (run_libevent) {
+            /* A notify fd fired: let libevent run its callback (new
+             * connections, IO returns, stop requests). */
+            event_base_loop(me->base, EVLOOP_NONBLOCK);
+        }
+
+        // Run IO queues after the event loop to catch things like
+        // re-submissions from proxy callbacks.
+        thread_io_queue_submit(me);
     }
 }
 
 // Cleanup io_uring provided buffers for a thread
 void memcached_thread_io_uring_cleanup(LIBEVENT_THREAD *me) {
-    if (settings.use_io_uring_registered_buffers && me->buf_ring) {
-        // Free the buffer ring
-        if (me->ring) {
-            io_uring_free_buf_ring(me->ring, me->buf_ring, me->io_uring_buf_count, me->io_uring_bgid);
-            me->buf_ring = NULL;
-        }
-
-        // Free buffer memory
-        if (me->io_uring_buf_mem) {
-            free(me->io_uring_buf_mem);
-            me->io_uring_buf_mem = NULL;
-        }
-
-        if (settings.verbose > 0) {
-            fprintf(stderr, "Thread %lu: Cleaned up io_uring provided buffers\n",
-                    (unsigned long)me->thread_id);
-        }
+    if (me->ring == NULL) {
+        return;
     }
-
-    // Clean up io_uring ring
-    if (me->ring) {
-        io_uring_queue_exit(me->ring);
-        free(me->ring);
-        me->ring = NULL;
-    }
+    /* Closing the ring releases the buffer ring registration with it. */
+    io_uring_queue_exit(me->ring);
+    free(me->ring);
+    me->ring = NULL;
+    me->buf_ring = NULL;
+    free(me->io_iovs);
+    me->io_iovs = NULL;
+    free(me->io_quiet);
+    me->io_quiet = NULL;
 }
 
+static int io_uring_roundup_pow2(int v) {
+    int r = 1;
+    while (r < v) r <<= 1;
+    return r;
+}
+
+/* Called by the worker thread itself, before it serves anything. */
 static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me) {
     int ret;
-    me->ring = malloc(sizeof(struct io_uring));
-    ret = io_uring_queue_init(settings.io_uring_depth, me->ring, 0); //todo add IO_URING_SETUP_SQPOLL if we want to use that.
-    if (ret < 0) {
-        fprintf(stderr, "Failed to initialize io_uring: %s\n", strerror(-ret));
+    struct io_uring_params p;
+
+    me->ring = calloc(1, sizeof(struct io_uring));
+    me->io_iovs = calloc(IO_URING_IOV_ARENA, sizeof(struct iovec));
+    if (me->ring == NULL || me->io_iovs == NULL) {
+        fprintf(stderr, "Failed to allocate io_uring state\n");
         exit(EXIT_FAILURE);
     }
-    me->io_uring_fd = eventfd(0, EFD_NONBLOCK);
+    me->io_iov_used = 0;
+    me->io_nquiet = 0;
+    me->io_quiet_cap = 256;
+    me->io_quiet = calloc(me->io_quiet_cap, sizeof(struct io_quiet_ent));
+    me->io_settle_armed = false;
+    if (me->io_quiet == NULL) {
+        fprintf(stderr, "Failed to allocate io_uring state\n");
+        exit(EXIT_FAILURE);
+    }
 
-    // Initialize provided buffer ring support
-    if (settings.use_io_uring_registered_buffers) {
-        me->io_uring_buf_count = settings.io_uring_buf_count;
-        me->io_uring_bgid = me->thread_baseid;  // Use thread ID as buffer group ID
-        me->buf_selected = 0;
-        me->buf_recycled = 0;
+    /* DEFER_TASKRUN: completions are only processed when this thread asks
+     * for them in io_uring_enter(), not at arbitrary points of its syscalls.
+     * The CQ is sized so a full batch of sends and recvs cannot overflow it. */
+    int depth = settings.io_uring_depth;
+    for (;;) {
+        memset(&p, 0, sizeof(p));
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
+                  IORING_SETUP_SUBMIT_ALL | IORING_SETUP_CQSIZE;
+        p.cq_entries = depth * 4;
+        ret = io_uring_queue_init_params(depth, me->ring, &p);
+        if (ret == -EINVAL) {
+            /* kernel older than 6.1 */
+            memset(&p, 0, sizeof(p));
+            p.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_CQSIZE;
+            p.cq_entries = depth * 4;
+            ret = io_uring_queue_init_params(depth, me->ring, &p);
+        }
+        if (ret == -EINVAL) {
+            ret = io_uring_queue_init(depth, me->ring, 0);
+        }
+        /* The memory of a ring counts against the user's RLIMIT_MEMLOCK
+         * (about 130 kB at the default depth, and 8 MB is a common limit for
+         * all of a user's processes together). A smaller ring only means
+         * submitting more often when very many connections are busy. */
+        if (ret != -ENOMEM || depth <= 64) {
+            break;
+        }
+        depth /= 4;
+    }
+    if (ret < 0) {
+        fprintf(stderr, "Failed to initialize io_uring: %s%s\n", strerror(-ret),
+                ret == -ENOMEM ? " (ring memory counts against RLIMIT_MEMLOCK, see ulimit -l)" : "");
+        exit(EXIT_FAILURE);
+    }
+    if (depth != settings.io_uring_depth && settings.verbose > 0) {
+        fprintf(stderr, "Thread %d: io_uring depth lowered to %d to fit RLIMIT_MEMLOCK\n",
+                me->thread_baseid, depth);
+    }
+    /* saves the fd lookup on every io_uring_enter() */
+    io_uring_register_ring_fd(me->ring);
+    me->io_quiet_ok = thread_io_uring_probe_quiet_send(me->ring);
+    /* Off unless asked for: on the loopback tests they were written for,
+     * quiet sends lost to reaping the send completions at every load level
+     * (see IO_URING_QUIET_MAX_BATCH). Kept for trying on a real network.
+     * MEMCACHED_IO_URING_QUIET=1 uses them always, =2 while not busy. */
+    me->io_quiet_mode = 0;
+    if (getenv("MEMCACHED_IO_URING_QUIET") != NULL) {
+        me->io_quiet_mode = atoi(getenv("MEMCACHED_IO_URING_QUIET"));
+    }
 
-        // Allocate backing memory for all buffers (page-aligned for better performance)
+    /* Provided buffers: the kernel picks one when data arrives, so idle
+     * connections hold no read buffer. */
+    me->buf_ring = NULL;
+    me->io_uring_buf_count = settings.io_uring_buf_count;
+    me->io_uring_bgid = 0;
+    me->buf_selected = 0;
+    me->buf_recycled = 0;
+    {
         size_t buf_size = IO_URING_REGISTERED_BUFFER_SIZE;
-        size_t total_mem = me->io_uring_buf_count * buf_size;
+        size_t total_mem = (size_t)me->io_uring_buf_count * buf_size;
+        int ring_entries = io_uring_roundup_pow2(me->io_uring_buf_count);
+        size_t ring_size = (ring_entries * sizeof(struct io_uring_buf));
+        void *ring_mem = NULL;
+        struct io_uring_buf_reg reg;
 
+        me->io_uring_buf_mem = NULL;
         /* Try huge pages for large io_uring buffer allocations */
         if (settings.use_hugepages && total_mem >= HUGEPAGE_SIZE_2MB) {
             unsigned int flags = HUGEPAGE_FLAG_PREFAULT |
@@ -1325,99 +1409,62 @@ static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me) {
                                  HUGEPAGE_FLAG_THP_FALLBACK |
                                  HUGEPAGE_FLAG_MALLOC_FALLBACK;
             me->io_uring_buf_mem = hugepage_alloc(total_mem, flags, NULL);
-            if (me->io_uring_buf_mem != NULL && settings.verbose > 0) {
-                fprintf(stderr, "Thread %d: io_uring buffers allocated with huge pages (%zu bytes)\n",
-                        me->thread_baseid, total_mem);
-            }
         }
-
-        /* Fall back to posix_memalign */
         if (me->io_uring_buf_mem == NULL) {
-            ret = posix_memalign((void **)&me->io_uring_buf_mem, 4096, total_mem);
-            if (ret != 0) {
+            if (posix_memalign((void **)&me->io_uring_buf_mem, 4096, total_mem) != 0) {
                 me->io_uring_buf_mem = NULL;
             }
         }
-
-        if (!me->io_uring_buf_mem) {
+        if (posix_memalign(&ring_mem, 4096, ring_size) != 0) {
+            ring_mem = NULL;
+        }
+        if (!me->io_uring_buf_mem || !ring_mem) {
             fprintf(stderr, "Failed to allocate io_uring buffer memory (%zu bytes)\n", total_mem);
             exit(EXIT_FAILURE);
         }
+        memset(ring_mem, 0, ring_size);
 
-        // Setup the provided buffer ring
-        // The ring size must be a power of 2 and at least as large as the number of buffers
-        int ring_entries = me->io_uring_buf_count;
-        // Round up to next power of 2
-        ring_entries--;
-        ring_entries |= ring_entries >> 1;
-        ring_entries |= ring_entries >> 2;
-        ring_entries |= ring_entries >> 4;
-        ring_entries |= ring_entries >> 8;
-        ring_entries |= ring_entries >> 16;
-        ring_entries++;
-        if (ring_entries < me->io_uring_buf_count) {
-            ring_entries = me->io_uring_buf_count;
-        }
-
-        /* Allocate the buf_ring descriptor ring manually so we can pass
-         * IOU_PBUF_RING_DMA with the data buffer region for DMA offload.
-         */
-        {
-            size_t ring_size = (ring_entries * sizeof(struct io_uring_buf))
-                               + sizeof(struct io_uring_buf_ring);
-            void *ring_mem = NULL;
-            struct io_uring_buf_reg reg = { };
-
-            ret = posix_memalign(&ring_mem, 4096, ring_size);
-            if (ret || !ring_mem) {
-                fprintf(stderr, "Failed to allocate buf_ring descriptor ring: %s\n",
-                        strerror(ret));
-                exit(EXIT_FAILURE);
-            }
-            memset(ring_mem, 0, ring_size);
-            me->buf_ring = (struct io_uring_buf_ring *)ring_mem;
-
+        ret = -EINVAL;
+#ifdef IOU_PBUF_RING_DMA
+        /* Kernels with the DMA offload patches take the data region along
+         * with the descriptor ring. */
+        memset(&reg, 0, sizeof(reg));
+        reg.ring_addr    = (unsigned long)ring_mem;
+        reg.ring_entries = ring_entries;
+        reg.bgid         = me->io_uring_bgid;
+        reg.flags        = IOU_PBUF_RING_DMA;
+        reg.resv[0]      = (unsigned long)me->io_uring_buf_mem;
+        reg.resv[1]      = total_mem;
+        ret = io_uring_register_buf_ring(me->ring, &reg, 0);
+#endif
+        if (ret) {
+            memset(&reg, 0, sizeof(reg));
             reg.ring_addr    = (unsigned long)ring_mem;
             reg.ring_entries = ring_entries;
             reg.bgid         = me->io_uring_bgid;
-            reg.flags        = IOU_PBUF_RING_DMA;
-            reg.resv[0]      = (unsigned long)me->io_uring_buf_mem;
-            reg.resv[1]      = total_mem;
-
             ret = io_uring_register_buf_ring(me->ring, &reg, 0);
-            if (ret) {
-                fprintf(stderr, "Failed to register io_uring buffer ring (DMA): %s\n",
-                        strerror(-ret));
-                /* Fall back to non-DMA buffer ring */
-                memset(&reg, 0, sizeof(reg));
-                reg.ring_addr    = (unsigned long)ring_mem;
-                reg.ring_entries = ring_entries;
-                reg.bgid         = me->io_uring_bgid;
-                ret = io_uring_register_buf_ring(me->ring, &reg, 0);
-                if (ret) {
-                    fprintf(stderr, "Failed to register io_uring buffer ring (fallback): %s\n",
-                            strerror(-ret));
-                    free(ring_mem);
-                    exit(EXIT_FAILURE);
-                }
-                fprintf(stderr, "Registered non-DMA buffer ring as fallback\n");
+        }
+        if (ret) {
+            /* Not fatal: connections then wait for readiness through the
+             * ring and read with read(2). */
+            fprintf(stderr, "Thread %d: no io_uring provided buffers (%s), using poll and read\n",
+                    me->thread_baseid, strerror(-ret));
+            free(ring_mem);
+            /* the data area may be a huge page mapping; it is small and this
+             * only happens on kernels before 5.19, so it is left in place */
+            me->io_uring_buf_mem = NULL;
+        } else {
+            me->buf_ring = (struct io_uring_buf_ring *)ring_mem;
+            me->io_uring_buf_mask = io_uring_buf_ring_mask(ring_entries);
+            for (int i = 0; i < me->io_uring_buf_count; i++) {
+                io_uring_buf_ring_add(me->buf_ring, me->io_uring_buf_mem + (i * buf_size),
+                                      buf_size, i, me->io_uring_buf_mask, i);
             }
-        }
-
-        // Add all buffers to the ring
-        for (int i = 0; i < me->io_uring_buf_count; i++) {
-            char *buf_ptr = me->io_uring_buf_mem + (i * buf_size);
-            io_uring_buf_ring_add(me->buf_ring, buf_ptr, buf_size, i,
-                                  io_uring_buf_ring_mask(ring_entries), i);
-        }
-        // Make all buffers visible to the kernel
-        io_uring_buf_ring_advance(me->buf_ring, me->io_uring_buf_count);
-
-        if (settings.verbose > 0) {
-            fprintf(stderr, "Thread %lu: Setup provided buffer ring with %d buffers (%zu bytes each), bgid=%d, tail=%u, mask=%d\n",
-                    (unsigned long)me->thread_id, me->io_uring_buf_count,
-                    (size_t)IO_URING_REGISTERED_BUFFER_SIZE, me->io_uring_bgid,
-                    me->buf_ring->tail, io_uring_buf_ring_mask(ring_entries));
+            io_uring_buf_ring_advance(me->buf_ring, me->io_uring_buf_count);
+            if (settings.verbose > 0) {
+                fprintf(stderr, "Thread %d: provided buffer ring with %d buffers of %zu bytes\n",
+                        me->thread_baseid, me->io_uring_buf_count, buf_size);
+            }
         }
     }
 
@@ -1426,6 +1473,7 @@ static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me) {
      * into memcached items (e.g., value data).
      */
     me->fixed_bufs_registered = false;
+#ifdef IOU_PBUF_RING_DMA
     {
         void *slab_base = slabs_get_mem_base();
         size_t slab_size = slabs_get_mem_limit();
@@ -1448,6 +1496,7 @@ static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me) {
             }
         }
     }
+#endif
 }
 
 /*
@@ -1511,9 +1560,6 @@ void memcached_thread_init(int nthreads, void *arg) {
     for (i = 0; i < nthreads; i++) {
         memcached_thread_notify_init(&threads[i].n);
         memcached_thread_notify_init(&threads[i].ion);
-        if (settings.use_io_uring) {
-            memcached_thread_io_uring_init(&threads[i]);
-        }
 #ifdef EXTSTORE
         threads[i].storage = arg;
 #endif
@@ -1522,7 +1568,7 @@ void memcached_thread_init(int nthreads, void *arg) {
         /* Reserve three fds for the libevent base, and two for the pipe */
         stats_state.reserved_fds += 5;
         if (settings.use_io_uring) {
-            stats_state.reserved_fds += 1; // io_uring eventfd
+            stats_state.reserved_fds += 1; // io_uring ring fd
         }
     }
 
