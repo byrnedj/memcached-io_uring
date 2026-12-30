@@ -3632,6 +3632,17 @@ void drive_machine(conn *c) {
                 pthread_mutex_lock(&c->thread->stats.mutex);
                 c->thread->stats.conn_yields++;
                 pthread_mutex_unlock(&c->thread->stats.mutex);
+                if (conn_uses_io_uring(c) && c->rbytes == 0) {
+                    /* Nothing is buffered, so there is nothing to come back
+                     * for. With libevent the read event stays registered
+                     * and wakes the connection when more arrives; on the
+                     * ring nothing is armed at this point, and stopping
+                     * here would leave the connection deaf (20 "noreply"
+                     * commands and then a pause did that). Wait for input
+                     * the usual way. */
+                    conn_set_state(c, conn_waiting);
+                    break;
+                }
                 if (c->rbytes > 0) {
                     /* We have already read in data into the input buffer,
                        so libevent will most likely not signal read events
