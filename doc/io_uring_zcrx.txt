@@ -1,0 +1,129 @@
+io_uring zero-copy receive (-O -o io_uring_zcrx=...)
+====================================================
+
+With -O, worker threads serve connections through io_uring. With
+
+    -o io_uring_zcrx=<interface>:<first rx queue>[:<area MB>[:<buffer bytes>]]
+
+each worker also takes over one receive queue of the network card (worker n
+takes queue first+n) and gives it a memory area of its own. The card then
+writes the payload of this server's packets straight into that area, and a
+receive completes once per packet fragment with the place of the data instead
+of copying it into a buffer. Commands are parsed where they arrived; the bytes
+of a value are copied once, from the area into the item.
+
+Defaults: an area of 256 MB per worker, buffers of 16384 bytes.
+
+Sizing. A buffer goes back to the card only when every fragment in it has
+been consumed, and with many connections on a queue their packets share
+buffers. Data that waits (in a socket's receive queue while the worker is
+busy, or on a connection, see below) therefore pins more memory than its own
+size, the more so the larger the buffers are. Larger buffers on the other hand
+mean fewer, larger fragments for large values. On a ConnectX-7 with 64 kB
+values written over 192 connections, 16 kB buffers were 6-8% faster than both
+4 kB and 32 kB ones, and 32 kB and 64 kB buffers ran a 256 MB area dry
+thousands of times in a few seconds, where the card then drops packets. Watch
+io_uring_zcrx_area_exhausted (see Statistics): if it counts, make the area
+larger or the buffers smaller.
+
+What it needs
+-------------
+
+- Linux 6.15 or later for the receive path itself, 6.17 or later for mlx5
+  cards. Buffers larger than a page, the kernel's copy counters and its
+  "area exhausted" event are in 7.2; without them the server uses page
+  sized buffers and reports less.
+- liburing 2.10 or later at build time.
+- A card and driver with header/data split and per-queue memory providers
+  (mlx5, bnxt, gve, fbnic at the time of writing). Tested with mlx5
+  (ConnectX-7).
+- CAP_NET_ADMIN for the worker threads, and a locked-memory limit (ulimit -l)
+  above threads x area size, or CAP_IPC_LOCK.
+- Huge pages for buffers larger than a page: the area is taken from the huge
+  page pool if it has room, else from transparent huge pages. If neither
+  yields memory that is contiguous at the buffer size, or the driver refuses
+  the size, the server says so and uses page sized buffers.
+- The card set up before the server starts, see below.
+
+The server exits at start if a worker cannot get its queue: a worker without
+its queue's area could not read what arrives there.
+
+Setting up the card
+-------------------
+
+scripts/zcrx-nic-setup.sh does it and undoes it:
+
+    scripts/zcrx-nic-setup.sh on eth0 192.0.2.10 11211 58 4
+    memcached -t 4 -O -o io_uring_zcrx=eth0:58 ...
+    ...
+    scripts/zcrx-nic-setup.sh off eth0
+
+"on" turns on header/data split (and hardware GRO on mlx5), keeps every other
+connection away from the queues given (the default RSS spread is limited to
+the queues below the first one), and steers TCP connections to that address
+and port to them. Use as many queues as worker threads.
+
+Only plain TCP connections of this server may land on those queues. Data in
+the area cannot be read with read(2): another program whose packets arrive
+there sees its reads fail with EFAULT.
+
+Which worker serves which connection
+------------------------------------
+
+Only the ring that owns a queue's area can receive what the queue delivers, so
+a new connection goes to the worker whose queue it arrived on. The server asks
+the kernel for the NAPI id of each of its queues (netlink, "netdev" family)
+and compares it with the connection's SO_INCOMING_NAPI_ID. Connections that
+arrive any other way (loopback, another card, a unix socket) are assigned
+round robin as usual; for TCP ones the kernel copies their data into the
+worker's area, which works and is counted (see the statistics). -N cannot be
+combined with this option.
+
+If the card's steering is changed while connections are open, packets of a
+connection can start to arrive on another worker's queue; that connection's
+receive then fails and it is closed.
+
+A connection that does not consume
+----------------------------------
+
+Fragments that wait on a connection pin their buffers, and the armed receive
+empties the socket as data arrives, so TCP's flow control does not act by
+itself. When more than 64 fragments wait on one connection (8, once a quarter
+of the worker's buffers are waiting), its receive is cancelled: further data
+stays in the socket, bounded by its receive buffer, and the receive is armed
+again when the connection has consumed what it had. A command that is not
+complete yet is moved out of its fragment before the connection waits for the
+rest.
+
+Statistics
+----------
+
+"stats" shows, summed over the workers:
+
+    io_uring_zcrx_threads           workers with an area
+    io_uring_zcrx_buffer_size       buffer size in use
+    io_uring_zcrx_fragments         receive completions that carried data
+    io_uring_zcrx_bytes             their bytes
+    io_uring_zcrx_copied_fragments  of which the kernel had to copy (data that
+    io_uring_zcrx_copied_bytes      did not arrive on the worker's queue)
+    io_uring_zcrx_area_exhausted    times the card found no free buffer in an
+                                    area: packets were dropped. Make the area
+                                    larger.
+    io_uring_zcrx_receive_pauses    receives cancelled for a connection that
+                                    did not consume
+    io_uring_zcrx_fragment_sizes    fragments by size: up to 64 bytes, 128,
+                                    256, ... 65536, larger
+    round_robin_fallback            connections that did not arrive on one of
+                                    the queues
+
+"stats settings" shows the option as given. The same totals are printed when
+the server exits.
+
+Testing without a card
+----------------------
+
+    -o io_uring_zcrx=nodev
+
+registers an area without a receive queue (Linux 7.2). The kernel then copies
+everything into the area; the code paths of the server are the same. It still
+needs CAP_NET_ADMIN.

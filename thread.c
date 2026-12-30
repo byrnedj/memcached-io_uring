@@ -19,6 +19,11 @@
 #include <string.h>
 #include <pthread.h>
 #include <poll.h>
+#include <net/if.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
+#include <linux/genetlink.h>
 #include <liburing.h>
 #include "queue.h"
 #include "tls.h"
@@ -108,6 +113,8 @@ static void cq_push(CQ *cq, CQ_ITEM *item);
 static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me);
 void memcached_thread_io_uring_cleanup(LIBEVENT_THREAD *me);
 static void worker_io_uring_loop(LIBEVENT_THREAD *me);
+static void thread_zcrx_rearm_event(LIBEVENT_THREAD *me);
+#define ZCRX_EVENT_ALLOC_FAIL_V75 0     /* zero-copy receive: the card found no free buffer in the area */
 
 static void thread_libevent_process(evutil_socket_t fd, short which, void *arg);
 static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg);
@@ -672,6 +679,7 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                      * the state machine once so it queues the first recv.
                      * The worker loop submits it. */
                     if (settings.use_io_uring && !IS_UDP(c->transport)) {
+                        conn_io_uring_use_zcrx(c);
                         drive_machine(c);
                     }
 #ifdef TLS
@@ -731,6 +739,10 @@ static int last_thread = -1;
 
 /* Last thread we assigned to a connection based on napi_id */
 static int last_thread_by_napi_id = -1;
+/* Connections go to the worker that owns their receive queue, see
+ * select_thread_by_zcrx_queue(). */
+static bool zcrx_by_queue = false;
+static LIBEVENT_THREAD *select_thread_by_zcrx_queue(int sfd);
 
 static LIBEVENT_THREAD *select_thread_round_robin(void)
 {
@@ -811,7 +823,9 @@ void dispatch_conn_new(int sfd, enum conn_states init_state, int event_flags,
     CQ_ITEM *item = NULL;
     LIBEVENT_THREAD *thread;
 
-    if (!settings.num_napi_ids)
+    if (zcrx_by_queue && transport == tcp_transport)
+        thread = select_thread_by_zcrx_queue(sfd);
+    else if (!settings.num_napi_ids)
         thread = select_thread_round_robin();
     else
         thread = select_thread_by_napi_id(sfd);
@@ -1273,13 +1287,32 @@ static void worker_io_uring_loop(LIBEVENT_THREAD *me) {
                     }
                 } else if (what == IOU_AUX_SETTLE) {
                     me->io_settle_armed = false;
+                } else if (what == IOU_AUX_ZCRX_EVENT) {
+                    /* the card wanted a buffer and the area had none:
+                     * packets were dropped */
+                    if (cqe->res == ZCRX_EVENT_ALLOC_FAIL_V75) {
+                        me->zcrx_alloc_fail++;
+                    }
+                    me->zcrx_event_fired = true;
                 }
                 continue;
             }
-            conn_io_uring_complete(me, ud, cqe->res, cqe->flags);
+            conn_io_uring_complete(me, ud, cqe->res, cqe->flags,
+                                   me->zcrx_on && (ud & 3) == IOU_OP_IN && (ud & IOU_FLAG_RXZC) ?
+                                   ((struct io_uring_zcrx_cqe *)(cqe + 1))->off : 0);
         }
         io_uring_cq_advance(ring, seen);
         me->io_last_batch = seen;
+        if (me->zcrx_on || me->rx_multishot) {
+            conn_io_uring_zcrx_run(me);
+            if (me->zcrx_on) {
+                thread_zcrx_flush(me);
+                if (me->zcrx_event_fired) {
+                    /* after the fragments of this trip went back */
+                    thread_zcrx_rearm_event(me);
+                }
+            }
+        }
 
         if (run_libevent) {
             /* A notify fd fired: let libevent run its callback (new
@@ -1307,6 +1340,457 @@ void memcached_thread_io_uring_cleanup(LIBEVENT_THREAD *me) {
     me->io_iovs = NULL;
     free(me->io_quiet);
     me->io_quiet = NULL;
+}
+
+/* ---- zero-copy receive (zcrx): -o io_uring_zcrx=<interface>:<first rx
+ * queue>[:<area MB>[:<buffer bytes>]] ----
+ *
+ * Worker n takes receive queue first + n of the network card and gives it a
+ * memory area to put packet payloads in; see the comment above
+ * tcp_read_zcrx() in memcached.c for what happens with them.
+ *
+ * What has to be arranged outside, see scripts/zcrx-nic-setup.sh:
+ *  - header/data split on the card, and with mlx5 hardware GRO;
+ *  - the connections of this server steered to those queues, one queue per
+ *    worker, and all others kept off them;
+ *  - CAP_NET_ADMIN, and a locked-memory limit above workers x area size (or
+ *    CAP_IPC_LOCK).
+ * Each connection is then served by the worker that owns the queue it
+ * arrives on, see select_thread_by_zcrx_queue(). Data that reaches a
+ * connection any other way (loopback, another card) is copied into the area
+ * by the kernel, which still works and is counted. */
+struct zcrx_ifq_reg_v75 {       /* the kernel's struct as of Linux 7.2; liburing's copy is older */
+    __u32 if_idx;
+    __u32 if_rxq;
+    __u32 rq_entries;
+    __u32 flags;
+    __u64 area_ptr;
+    __u64 region_ptr;
+    struct io_uring_zcrx_offsets offsets;
+    __u32 zcrx_id;
+    __u32 rx_buf_len;
+    __u64 event_desc;
+    __u64 __resv[2];
+};
+struct zcrx_event_desc_v75 {
+    __u64 user_data;
+    __u32 type_mask;
+    __u32 flags;                /* 1: stats_offset is valid */
+    __u64 stats_offset;
+    __u64 __resv2[9];
+};
+struct zcrx_ctrl_v75 {          /* argument of IORING_REGISTER_ZCRX_CTRL */
+    __u32 zcrx_id;
+    __u32 op;
+    __u64 __resv[2];
+    __u32 event_type;           /* for ZCRX_CTRL_ARM_EVENT; unused otherwise */
+    __u32 __resv2[11];
+};
+#define ZCRX_REG_NODEV_V75 2            /* registration flag: no network card, the kernel copies */
+#define ZCRX_REGISTER_CTRL_V75 36       /* IORING_REGISTER_ZCRX_CTRL */
+#define ZCRX_CTRL_FLUSH_RQ_V75 0
+#define ZCRX_CTRL_ARM_EVENT_V75 2
+#define ZCRX_DEFAULT_AREA_MB 256
+#define ZCRX_DEFAULT_BUF 16384
+
+struct zcrx_spec {
+    char ifname[IF_NAMESIZE];
+    bool nodev;
+    unsigned first, area_mb, buf_len;
+};
+
+/* Returns NULL if 'spec' is well formed, else what is wrong with it. */
+static const char *zcrx_spec_parse(const char *spec, struct zcrx_spec *out) {
+    const char *colon = strchr(spec, ':');
+    size_t page = sysconf(_SC_PAGESIZE);
+    size_t iflen = colon ? (size_t)(colon - spec) : strlen(spec);
+    memset(out, 0, sizeof(*out));
+    out->area_mb = ZCRX_DEFAULT_AREA_MB;
+    out->buf_len = ZCRX_DEFAULT_BUF;
+    /* "nodev" instead of an interface, for testing: no receive queue is
+     * involved, the kernel copies everything it receives into the area, and
+     * it only takes returned fragments back when told to. */
+    if (iflen == 0 || iflen >= sizeof(out->ifname) || (colon == NULL && strcmp(spec, "nodev") != 0)) {
+        return "expected <interface>:<first rx queue>[:<area MB>[:<buffer bytes>]]";
+    }
+    memcpy(out->ifname, spec, iflen);
+    if (colon != NULL) {
+        sscanf(colon + 1, "%u:%u:%u", &out->first, &out->area_mb, &out->buf_len);
+    }
+    out->nodev = strcmp(out->ifname, "nodev") == 0;
+    if (!out->nodev && if_nametoindex(out->ifname) == 0) {
+        return "no such interface";
+    }
+    if (out->area_mb < 2 || out->area_mb > 65536) {
+        return "the area has to be between 2 and 65536 MB";
+    }
+    if (out->buf_len < page || (out->buf_len & (out->buf_len - 1)) != 0 || out->buf_len > (2u << 20)) {
+        return "the buffer size has to be a power of two between the page size and 2 MB";
+    }
+    if (out->nodev) {
+        out->buf_len = page; /* the only size the kernel takes without a card */
+    }
+    out->area_mb = (out->area_mb + 1) & ~1u;
+    return NULL;
+}
+
+const char *io_uring_zcrx_check(const char *spec) {
+    struct zcrx_spec sp;
+    return zcrx_spec_parse(spec, &sp);
+}
+
+/* Totals over the workers, read without their cooperation: counters only. */
+void io_uring_zcrx_totals(struct io_uring_zcrx_totals *out) {
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < settings.num_threads; i++) {
+        LIBEVENT_THREAD *t = &threads[i];
+        if (!t->zcrx_on) {
+            continue;
+        }
+        out->threads++;
+        out->buf_len = t->zcrx_buf_len;
+        out->frags += t->zcrx_frags;
+        out->bytes += t->zcrx_bytes;
+        out->alloc_fail += t->zcrx_alloc_fail;
+        out->pauses += t->zcrx_pauses;
+        if (t->zcrx_stats != NULL) {
+            out->copied_frags += t->zcrx_stats[0];
+            out->copied_bytes += t->zcrx_stats[1];
+        }
+        for (int b = 0; b < IO_ZCRX_HIST; b++) {
+            out->hist[b] += t->zcrx_hist[b];
+        }
+    }
+}
+
+/* At exit: what became of the zero-copy sends (MEMCACHED_IO_URING_ZC) and
+ * receives. */
+static void thread_io_uring_zc_report(void) {
+    uint64_t sends = 0, notifs = 0, copied = 0;
+    struct io_uring_zcrx_totals z;
+    for (int i = 0; i < settings.num_threads; i++) {
+        sends += threads[i].io_zc_sends;
+        notifs += threads[i].io_zc_notifs;
+        copied += threads[i].io_zc_copied;
+    }
+    io_uring_zcrx_totals(&z);
+    if (sends > 0) {
+        fprintf(stderr, "io_uring zero-copy sends: %llu queued, %llu notifications, %llu copied by the kernel\n",
+                (unsigned long long)sends, (unsigned long long)notifs, (unsigned long long)copied);
+    }
+    if (z.threads > 0 && (z.frags > 0 || settings.verbose > 0)) {
+        fprintf(stderr, "io_uring zero-copy receive on %d threads: %llu fragments, %llu bytes (%.0f per fragment), "
+                "of which the kernel copied %llu fragments, %llu bytes; area exhausted %llu times; "
+                "receives paused %llu times; fragments by size (64 bytes, doubling):", z.threads,
+                (unsigned long long)z.frags, (unsigned long long)z.bytes, z.frags ? (double)z.bytes / z.frags : 0.0,
+                (unsigned long long)z.copied_frags, (unsigned long long)z.copied_bytes,
+                (unsigned long long)z.alloc_fail, (unsigned long long)z.pauses);
+        for (int b = 0; b < IO_ZCRX_HIST; b++) {
+            fprintf(stderr, "%s%llu", b ? "," : " ", (unsigned long long)z.hist[b]);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+/* Memory for the receive area, 'len' bytes aligned to 2 MB. Buffers larger
+ * than a page need memory that is physically contiguous at that size: huge
+ * pages from the pool if the administrator reserved some, else transparent
+ * huge pages if the kernel hands them out. Whether that worked shows when
+ * the area is registered. */
+static char *zcrx_area_alloc(size_t len, bool want_huge) {
+    const size_t huge = 2u << 20;
+    char *area = MAP_FAILED;
+    if (want_huge) {
+        area = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_HUGETLB, -1, 0);
+    }
+    if (area == MAP_FAILED) {
+        char *raw = mmap(NULL, len + huge, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (raw == MAP_FAILED) {
+            return NULL;
+        }
+        area = (char *)(((uintptr_t)raw + huge - 1) & ~(uintptr_t)(huge - 1));
+        if (area > raw) {
+            munmap(raw, area - raw);
+        }
+        if (area + len < raw + len + huge) {
+            munmap(area + len, (raw + len + huge) - (area + len));
+        }
+        if (want_huge) {
+            madvise(area, len, MADV_HUGEPAGE);
+        }
+    }
+    memset(area, 0, len);
+    return area;
+}
+
+static const char *zcrx_hint(int err) {
+    switch (err) {
+    case EPERM: return "CAP_NET_ADMIN is needed";
+    case ENODEV: return "no such interface";
+    case ENOMEM: return "the areas count against the locked-memory limit (ulimit -l) unless the process has CAP_IPC_LOCK";
+    case EOPNOTSUPP: return "the kernel or the driver cannot do it on this queue";
+    case EBUSY:
+    case EEXIST: return "the queue is already in use for zero-copy receive or AF_XDP";
+    case EINVAL:
+    case ERANGE: return "check that the queue exists and that header/data split is on "
+                        "(ethtool -G <if> tcp-data-split on; mlx5 also wants ethtool -K <if> rx-gro-hw on)";
+    default: return "see scripts/zcrx-nic-setup.sh";
+    }
+}
+
+/* Runs in the worker, after its ring was created. The option was asked for
+ * explicitly and connections cannot be served half way (a worker without
+ * its queue's area cannot read what arrives there), so failure ends the
+ * server. */
+static void thread_io_uring_zcrx_setup(LIBEVENT_THREAD *me, const char *spec) {
+    struct zcrx_spec sp;
+    size_t page = sysconf(_SC_PAGESIZE);
+    const char *bad = zcrx_spec_parse(spec, &sp);
+    if (bad != NULL) {
+        fprintf(stderr, "io_uring_zcrx=%s: %s\n", spec, bad);
+        exit(EXIT_FAILURE);
+    }
+    unsigned ifindex = sp.nodev ? 0 : if_nametoindex(sp.ifname);
+    unsigned rxq = sp.nodev ? 0 : sp.first + me->thread_baseid;
+
+    size_t area_len = (size_t)sp.area_mb << 20;
+    unsigned rq_entries = 1;
+    while (rq_entries < area_len / page) rq_entries <<= 1;
+    if (rq_entries > 32768) rq_entries = 32768;
+    /* the queue, a page for its header, and a page for the kernel's counters */
+    size_t rq_len = ((rq_entries * sizeof(struct io_uring_zcrx_rqe) + page - 1) & ~(page - 1)) + 2 * page;
+    char *rq = mmap(NULL, rq_len, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    char *area = zcrx_area_alloc(area_len, sp.buf_len > page);
+    if (area == NULL || rq == MAP_FAILED) {
+        fprintf(stderr, "Thread %d: zero-copy receive: mmap: %s\n", me->thread_baseid, strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+
+    /* Up to six attempts: with the buffer size asked for, then with pages;
+     * each first with the kernel's counters and its "area exhausted" event
+     * (Linux 7.2), then with the counters only, then with neither. Only
+     * failures that another form of the request can cure are tried again. */
+    int ret = -EINVAL;
+    unsigned try_len = sp.buf_len;
+    struct zcrx_ifq_reg_v75 reg;
+    struct io_uring_zcrx_area_reg area_reg;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        struct io_uring_region_desc region;
+        struct zcrx_event_desc_v75 ev;
+        int extras = 2 - attempt % 3;
+        if (attempt >= 3 && sp.buf_len == page) {
+            break;
+        }
+        try_len = attempt < 3 ? sp.buf_len : page;
+        memset(&area_reg, 0, sizeof(area_reg));
+        area_reg.addr = (__u64)(unsigned long)area;
+        area_reg.len = area_len;
+        memset(&region, 0, sizeof(region));
+        region.user_addr = (__u64)(unsigned long)rq;
+        region.size = rq_len;
+        region.flags = IORING_MEM_REGION_TYPE_USER;
+        memset(&ev, 0, sizeof(ev));
+        ev.user_data = (IOU_AUX_ZCRX_EVENT << 2) | IOU_OP_AUX;
+        ev.type_mask = (sp.nodev || extras < 2) ? 0 : 1u << ZCRX_EVENT_ALLOC_FAIL_V75;
+        ev.flags = 1;
+        ev.stats_offset = rq_len - page;
+        memset(&reg, 0, sizeof(reg));
+        reg.if_idx = ifindex;
+        reg.if_rxq = rxq;
+        reg.flags = sp.nodev ? ZCRX_REG_NODEV_V75 : 0;
+        reg.rq_entries = rq_entries;
+        reg.area_ptr = (__u64)(unsigned long)&area_reg;
+        reg.region_ptr = (__u64)(unsigned long)&region;
+        /* a page-sized request is spelled 0, which every kernel with zcrx takes */
+        reg.rx_buf_len = try_len > page ? try_len : 0;
+        if (extras) reg.event_desc = (__u64)(unsigned long)&ev;
+        ret = io_uring_register_ifq(me->ring, (struct io_uring_zcrx_ifq_reg *)&reg);
+        if (ret == 0) {
+            me->zcrx_stats = extras ? (uint64_t *)(rq + rq_len - page) : NULL;
+            break;
+        }
+        if (ret != -EINVAL && ret != -ERANGE && ret != -EOPNOTSUPP) {
+            break;
+        }
+    }
+    if (ret != 0) {
+        fprintf(stderr, "Thread %d: zero-copy receive on %s queue %u could not be set up: %s (%s)\n",
+                me->thread_baseid, sp.ifname, rxq, strerror(-ret), zcrx_hint(-ret));
+        exit(EXIT_FAILURE);
+    }
+    me->zcrx_id = reg.zcrx_id;
+    me->zcrx_area = area;
+    me->zcrx_token = area_reg.rq_area_token;
+    me->zcrx_rqes = (struct io_uring_zcrx_rqe *)(rq + reg.offsets.rqes);
+    me->zcrx_khead = (unsigned *)(rq + reg.offsets.head);
+    me->zcrx_ktail = (unsigned *)(rq + reg.offsets.tail);
+    me->zcrx_rq_entries = reg.rq_entries;
+    me->zcrx_rq_tail = 0;
+    me->zcrx_dirty = false;
+    me->zcrx_nodev = sp.nodev;
+    me->zcrx_ifindex = ifindex;
+    me->zcrx_rxq = rxq;
+    me->zcrx_buf_len = try_len;
+    me->zcrx_area_mb = sp.area_mb;
+    me->zcrx_backlog = NULL;
+    me->zcrx_nbacklog = me->zcrx_backlog_cap = 0;
+    /* Fragments waiting on connections pin their buffers: a quarter of the
+     * area's buffers waiting is where connections are held short. */
+    me->zcrx_queued_high = (int)((area_len / try_len) / 4);
+    me->zcrx_on = true;
+    if (settings.verbose > 0 || try_len != sp.buf_len) {
+        fprintf(stderr, "Thread %d: zero-copy receive on %s queue %u, %u MB, buffers of %u bytes%s\n",
+                me->thread_baseid, sp.ifname, rxq, sp.area_mb, try_len,
+                try_len != sp.buf_len ? " (the size asked for was refused: the area needs huge pages for it, "
+                                        "and the driver has to support it)" : "");
+    }
+}
+
+/* The kernel reports an exhausted area once and then stays silent until the
+ * event is armed again. */
+static void thread_zcrx_rearm_event(LIBEVENT_THREAD *me) {
+    struct zcrx_ctrl_v75 ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.zcrx_id = me->zcrx_id;
+    ctrl.op = ZCRX_CTRL_ARM_EVENT_V75;
+    ctrl.event_type = ZCRX_EVENT_ALLOC_FAIL_V75;
+    io_uring_register(me->ring->ring_fd, ZCRX_REGISTER_CTRL_V75, &ctrl, 0);
+    me->zcrx_event_fired = false;
+}
+
+/* ---- which worker owns the queue a connection arrives on ----
+ *
+ * The kernel knows a receive queue's packet processing context by a number
+ * (its NAPI id) and tells it for every socket (SO_INCOMING_NAPI_ID). The
+ * numbers of our queues are asked for once over netlink ("netdev" family,
+ * queue-get), after the workers registered their areas: registering restarts
+ * the queue. The constants are spelled out because the header that has them
+ * (linux/netdev.h, Linux 6.8) is often older than the kernel. */
+#define ZCRX_NETDEV_CMD_QUEUE_GET 10
+#define ZCRX_NETDEV_A_QUEUE_ID 1
+#define ZCRX_NETDEV_A_QUEUE_IFINDEX 2
+#define ZCRX_NETDEV_A_QUEUE_TYPE 3
+#define ZCRX_NETDEV_A_QUEUE_NAPI_ID 4
+
+struct zcrx_nl_req {
+    struct nlmsghdr n;
+    struct genlmsghdr g;
+    char attrs[128];
+};
+
+static void zcrx_nl_put(struct zcrx_nl_req *req, int type, const void *data, int len) {
+    struct nlattr *a = (struct nlattr *)((char *)req + NLMSG_ALIGN(req->n.nlmsg_len));
+    a->nla_type = type;
+    a->nla_len = NLA_HDRLEN + len;
+    memcpy((char *)a + NLA_HDRLEN, data, len);
+    req->n.nlmsg_len = NLMSG_ALIGN(req->n.nlmsg_len) + NLA_ALIGN(a->nla_len);
+}
+
+/* Send one request, read the answer; returns the attribute 'want' of it as
+ * an unsigned number (of 2 or 4 bytes), or -1. */
+static long zcrx_nl_ask(int fd, struct zcrx_nl_req *req, int want) {
+    char resp[4096];
+    struct sockaddr_nl kernel;
+    memset(&kernel, 0, sizeof(kernel));
+    kernel.nl_family = AF_NETLINK;
+    if (sendto(fd, req, req->n.nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof(kernel)) < 0) {
+        return -1;
+    }
+    ssize_t got = recv(fd, resp, sizeof(resp), 0);
+    struct nlmsghdr *h = (struct nlmsghdr *)resp;
+    if (got < (ssize_t)NLMSG_HDRLEN || !NLMSG_OK(h, (size_t)got) || h->nlmsg_type == NLMSG_ERROR) {
+        return -1;
+    }
+    char *p = (char *)NLMSG_DATA(h) + GENL_HDRLEN;
+    char *end = (char *)h + h->nlmsg_len;
+    while (p + NLA_HDRLEN <= end) {
+        struct nlattr *a = (struct nlattr *)p;
+        if (a->nla_len < NLA_HDRLEN || p + a->nla_len > end) {
+            break;
+        }
+        if ((a->nla_type & NLA_TYPE_MASK) == want) {
+            if (a->nla_len == NLA_HDRLEN + 2) {
+                uint16_t v;
+                memcpy(&v, p + NLA_HDRLEN, 2);
+                return v;
+            } else if (a->nla_len == NLA_HDRLEN + 4) {
+                uint32_t v;
+                memcpy(&v, p + NLA_HDRLEN, 4);
+                return v;
+            }
+            return -1;
+        }
+        p += NLA_ALIGN(a->nla_len);
+    }
+    return -1;
+}
+
+/* The NAPI id of every worker's queue into LIBEVENT_THREAD.napi_id; returns
+ * false if the kernel would not say. */
+static bool zcrx_learn_napi_ids(void) {
+    struct zcrx_nl_req req;
+    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+    bool ok = true;
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+    if (fd < 0) {
+        return false;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    memset(&req, 0, sizeof(req));
+    req.n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+    req.n.nlmsg_type = GENL_ID_CTRL;
+    req.n.nlmsg_flags = NLM_F_REQUEST;
+    req.g.cmd = CTRL_CMD_GETFAMILY;
+    req.g.version = 1;
+    zcrx_nl_put(&req, CTRL_ATTR_FAMILY_NAME, "netdev", 7);
+    long family = zcrx_nl_ask(fd, &req, CTRL_ATTR_FAMILY_ID);
+    for (int i = 0; ok && i < settings.num_threads; i++) {
+        uint32_t v;
+        if (family <= 0) {
+            ok = false;
+            break;
+        }
+        memset(&req, 0, sizeof(req));
+        req.n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+        req.n.nlmsg_type = (uint16_t)family;
+        req.n.nlmsg_flags = NLM_F_REQUEST;
+        req.n.nlmsg_seq = i + 1;
+        req.g.cmd = ZCRX_NETDEV_CMD_QUEUE_GET;
+        req.g.version = 1;
+        v = threads[i].zcrx_ifindex;
+        zcrx_nl_put(&req, ZCRX_NETDEV_A_QUEUE_IFINDEX, &v, 4);
+        v = 0; /* a receive queue */
+        zcrx_nl_put(&req, ZCRX_NETDEV_A_QUEUE_TYPE, &v, 4);
+        v = threads[i].zcrx_rxq;
+        zcrx_nl_put(&req, ZCRX_NETDEV_A_QUEUE_ID, &v, 4);
+        long id = zcrx_nl_ask(fd, &req, ZCRX_NETDEV_A_QUEUE_NAPI_ID);
+        if (id <= 0) {
+            ok = false;
+        }
+        threads[i].napi_id = id > 0 ? (int)id : 0;
+    }
+    close(fd);
+    return ok;
+}
+
+/* With zero-copy receive a connection belongs to the worker whose queue it
+ * arrives on: only that worker's ring can read the area the queue fills.
+ * Connections from anywhere else (loopback, another card) carry a NAPI id
+ * that is none of ours, or none; they go round and their data is copied. */
+static LIBEVENT_THREAD *select_thread_by_zcrx_queue(int sfd) {
+    int napi_id = 0;
+    socklen_t len = sizeof(napi_id);
+    if (getsockopt(sfd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &napi_id, &len) == 0 && napi_id > 0) {
+        for (int i = 0; i < settings.num_threads; i++) {
+            if (threads[i].napi_id == napi_id) {
+                return threads + i;
+            }
+        }
+    }
+    STATS_LOCK();
+    stats.round_robin_fallback++;
+    STATS_UNLOCK();
+    return select_thread_round_robin();
 }
 
 static int io_uring_roundup_pow2(int v) {
@@ -1340,11 +1824,18 @@ static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me) {
      * for them in io_uring_enter(), not at arbitrary points of its syscalls.
      * The CQ is sized so a full batch of sends and recvs cannot overflow it. */
     int depth = settings.io_uring_depth;
+    const char *zcrx_spec = settings.io_uring_zcrx;
     for (;;) {
         memset(&p, 0, sizeof(p));
         p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
                   IORING_SETUP_SUBMIT_ALL | IORING_SETUP_CQSIZE;
         p.cq_entries = depth * 4;
+        if (zcrx_spec != NULL) {
+            /* Zero-copy receive needs the large completion format and posts
+             * a completion per packet fragment: 64 kB arrive as 45 or more. */
+            p.flags |= IORING_SETUP_CQE32;
+            p.cq_entries = depth * 32;
+        }
         ret = io_uring_queue_init_params(depth, me->ring, &p);
         if (ret == -EINVAL) {
             /* kernel older than 6.1 */
@@ -1384,6 +1875,43 @@ static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me) {
     me->io_quiet_mode = 0;
     if (getenv("MEMCACHED_IO_URING_QUIET") != NULL) {
         me->io_quiet_mode = atoi(getenv("MEMCACHED_IO_URING_QUIET"));
+    }
+    me->zcrx_on = false;
+    me->zcrx_frags = me->zcrx_bytes = 0;
+    me->zcrx_stats = NULL;
+    me->zcrx_free_frags = NULL;
+    me->zcrx_ready = NULL;
+    me->zcrx_nready = me->zcrx_ready_cap = 0;
+    me->zcrx_event_fired = false;
+    me->zcrx_alloc_fail = me->zcrx_pauses = 0;
+    me->zcrx_queued = 0;
+    me->zcrx_queued_high = INT_MAX;
+    me->zcrx_frag_cap = IO_RX_FRAG_CAP;
+    memset(me->zcrx_hist, 0, sizeof(me->zcrx_hist));
+    if (zcrx_spec != NULL) {
+        thread_io_uring_zcrx_setup(me, zcrx_spec);
+    }
+    me->rx_multishot = false;
+    /* Experimental: zero-copy sends for responses of at least this many
+     * bytes, see conn_io_uring_queue_send(). Off unless asked for. */
+    me->io_zc_min = 0;
+    me->io_zc_sends = me->io_zc_notifs = me->io_zc_copied = 0;
+    if (getenv("MEMCACHED_IO_URING_ZC") != NULL || zcrx_spec != NULL) {
+        static bool report_registered = false;
+        pthread_mutex_lock(&init_lock);
+        if (!report_registered) {
+            report_registered = true;
+            atexit(thread_io_uring_zc_report);
+        }
+        pthread_mutex_unlock(&init_lock);
+    }
+    if (getenv("MEMCACHED_IO_URING_ZC") != NULL) {
+        struct io_uring_probe *probe = io_uring_get_probe_ring(me->ring);
+        if (probe != NULL && io_uring_opcode_supported(probe, IORING_OP_SENDMSG_ZC)) {
+            me->io_zc_min = atol(getenv("MEMCACHED_IO_URING_ZC"));
+            if (me->io_zc_min < 0) me->io_zc_min = 0;
+        }
+        if (probe != NULL) io_uring_free_probe(probe);
     }
 
     /* Provided buffers: the kernel picks one when data arrives, so idle
@@ -1466,6 +1994,16 @@ static void memcached_thread_io_uring_init(LIBEVENT_THREAD *me) {
                         me->thread_baseid, me->io_uring_buf_count, buf_size);
             }
         }
+    }
+
+    /* Experimental: one receive per connection that stays armed and hands
+     * over provided buffers as they fill, see conn_io_uring_arm_recv_zc(). */
+    me->rx_multishot = !me->zcrx_on && me->buf_ring != NULL &&
+                       getenv("MEMCACHED_IO_URING_MULTISHOT") != NULL &&
+                       atoi(getenv("MEMCACHED_IO_URING_MULTISHOT")) != 0;
+    if (me->rx_multishot) {
+        /* here a waiting fragment is a provided buffer */
+        me->zcrx_queued_high = settings.io_uring_buf_count / 4;
     }
 
     /* Register the preallocated slab memory as a fixed buffer for DMA offload.
@@ -1581,5 +2119,24 @@ void memcached_thread_init(int nthreads, void *arg) {
     pthread_mutex_lock(&init_lock);
     wait_for_thread_registration(nthreads);
     pthread_mutex_unlock(&init_lock);
+
+    if (settings.use_io_uring && settings.io_uring_zcrx != NULL && !threads[0].zcrx_nodev) {
+        /* Zero-copy receive on a network card: connections have to reach
+         * the worker that owns their queue. With one worker there is
+         * nothing to choose. */
+        if (zcrx_learn_napi_ids()) {
+            zcrx_by_queue = true;
+            if (settings.verbose > 0) {
+                for (i = 0; i < nthreads; i++) {
+                    fprintf(stderr, "Thread %d: receive queue %u has NAPI id %d\n",
+                            i, threads[i].zcrx_rxq, threads[i].napi_id);
+                }
+            }
+        } else if (nthreads > 1) {
+            fprintf(stderr, "io_uring_zcrx: the kernel does not tell which receive queue is which (netlink "
+                            "\"netdev\" family, queue-get): connections cannot be matched to workers\n");
+            exit(EXIT_FAILURE);
+        }
+    }
 }
 

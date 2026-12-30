@@ -68,6 +68,7 @@
  */
 static int new_socket(struct addrinfo *ai);
 static ssize_t tcp_read(conn *arg, void *buf, size_t count);
+static ssize_t tcp_read_zcrx(conn *arg, void *buf, size_t count);
 static ssize_t tcp_sendmsg(conn *arg, struct msghdr *msg, int flags);
 static ssize_t tcp_write(conn *arg, void *buf, size_t count);
 
@@ -230,6 +231,7 @@ void stats_reset(void) {
 static void settings_init(void) {
     settings.use_io_uring = false;
     settings.use_io_uring_registered_buffers = false;
+    settings.io_uring_zcrx = NULL;
     settings.io_uring_depth = 1024; /* default io_uring depth */
     settings.io_uring_buf_count = 1024; /* read buffers per worker thread, READ_BUFFER_SIZE each: 16 MB */
     settings.use_cas = true;
@@ -414,9 +416,19 @@ int stop_conn_timeout_thread(void) {
 /*
  * read buffer cache helper functions
  */
+static void thread_zcrx_return(LIBEVENT_THREAD *t, uint64_t off, uint32_t len);
+static void conn_io_uring_frag_done(conn *c, struct io_rx_frag *f);
+static void conn_io_uring_resched(conn *c);
+static void conn_io_uring_arm_recv_zc(conn *c);
+static bool conn_io_uring_rbuf_own(conn *c);
+
 static void rbuf_release(conn *c) {
     if (c->rbuf != NULL && c->rbytes == 0 && !IS_UDP(c->transport)) {
-        if (c->rbuf_provided) {
+        if (c->rbuf_frag != NULL) {
+            /* a zero-copy receive fragment that was parsed in place */
+            conn_io_uring_frag_done(c, c->rbuf_frag);
+            c->rbuf_frag = NULL;
+        } else if (c->rbuf_provided) {
             /* an io_uring provided buffer: hand it back to the kernel */
             io_uring_buf_recycle(c->thread, c->rbuf_bid);
             c->rbuf_provided = false;
@@ -458,7 +470,10 @@ bool rbuf_switch_to_malloc(conn *c) {
         return false;
 
     memcpy(tmp, c->rcurr, c->rbytes);
-    if (c->rbuf_provided) {
+    if (c->rbuf_frag != NULL) {
+        conn_io_uring_frag_done(c, c->rbuf_frag);
+        c->rbuf_frag = NULL;
+    } else if (c->rbuf_provided) {
         io_uring_buf_recycle(c->thread, c->rbuf_bid);
         c->rbuf_provided = false;
     } else {
@@ -574,6 +589,9 @@ void conn_worker_readd(conn *c) {
     assert(c->resps_suspended == 0); // TODO: remove assert.
 
     if (conn_uses_io_uring(c)) {
+        /* A connection that was with a side thread reads through the ring
+         * again, if this worker receives that way. */
+        conn_io_uring_use_zcrx(c);
         /* No libevent event to restore: run the state machine, which queues
          * whatever the connection waits for next. */
         switch (c->state) {
@@ -773,6 +791,15 @@ conn *conn_new(const int sfd, enum conn_states init_state,
     c->io_rx_ready = false;
     c->io_big_reads = 0;
     c->rbuf_provided = false;
+    c->io_rxzc = false;
+    c->io_rxzc_end = 0;
+    c->io_rx_pausing = false;
+    c->io_rx_queued = 0;
+    c->io_rx_pause_at = IO_RX_FRAG_CAP;
+    c->io_rx_head = c->io_rx_tail = NULL;
+    c->rbuf_frag = NULL;
+    c->io_zc_off = false;
+    c->io_zc_rec = NULL;
     c->rlbytes = 0;
     c->cmd = -1;
     c->rbytes = 0;
@@ -1251,9 +1278,8 @@ mc_resp *resp_start_unlinked(conn *c) {
     return resp;
 }
 
-// returns next response in chain.
-mc_resp* resp_finish(conn *c, mc_resp *resp) {
-    mc_resp *next = resp->next;
+/* Give back what a response object holds, and the object. */
+static void resp_release(LIBEVENT_THREAD *th, mc_resp *resp) {
     if (resp->item) {
         // TODO: cache hash value in resp obj?
         item_remove(resp->item);
@@ -1275,16 +1301,72 @@ mc_resp* resp_finish(conn *c, mc_resp *resp) {
         // If we had a pending IO, tell it to internally clean up then return
         // the main object back to our thread cache.
         io->finalize_cb(io);
-        do_cache_free(c->thread->io_cache, io);
+        do_cache_free(th->io_cache, io);
         resp->io_pending = NULL;
     }
+    resp_free(th, resp);
+}
+
+/* A zero-copy send in flight (io_uring, see conn_io_uring_queue_send()).
+ *
+ * The kernel sends straight from the memory of the responses: the header in
+ * the response object, the value in the item. It may read that memory again
+ * (retransmissions) until the peer has acknowledged the data, and says so
+ * with a second completion, the notification. Until then the response
+ * objects and the items they reference must stay as they are, whatever
+ * happens to the connection.
+ *
+ * So every response such a send covers points to the send's record. When the
+ * connection is done with the response (resp_finish()), it is unlinked from
+ * the connection as usual but only parked on the record; the notification
+ * releases what is parked, and whatever is finished after it is released at
+ * once. 'refs' counts the covered responses a connection still has. */
+struct io_zc_rec {
+    conn *c;
+    uint16_t gen;       /* c->io_gen when the send was queued */
+    bool notif_seen;
+    int refs;
+    mc_resp *held;
+};
+
+static void io_zc_rec_notified(LIBEVENT_THREAD *t, struct io_zc_rec *rec) {
+    mc_resp *resp = rec->held;
+    rec->held = NULL;
+    rec->notif_seen = true;
+    while (resp) {
+        mc_resp *next = resp->next;
+        resp->zc_rec = NULL;
+        resp_release(t, resp);
+        resp = next;
+    }
+    if (rec->refs == 0) {
+        free(rec);
+    }
+}
+
+// returns next response in chain.
+mc_resp* resp_finish(conn *c, mc_resp *resp) {
+    mc_resp *next = resp->next;
     if (c->resp_head == resp) {
         c->resp_head = next;
     }
     if (c->resp == resp) {
         c->resp = NULL;
     }
-    resp_free(c->thread, resp);
+    struct io_zc_rec *rec = resp->zc_rec;
+    if (rec != NULL) {
+        rec->refs--;
+        if (!rec->notif_seen) {
+            resp->next = rec->held;
+            rec->held = resp;
+            return next;
+        }
+        resp->zc_rec = NULL;
+        if (rec->refs == 0) {
+            free(rec);
+        }
+    }
+    resp_release(c->thread, resp);
     return next;
 }
 
@@ -1965,6 +2047,26 @@ void server_stats(ADD_STAT add_stats, void *c) {
 #endif
     APPEND_STAT("unexpected_napi_ids", "%llu", (unsigned long long)stats.unexpected_napi_ids);
     APPEND_STAT("round_robin_fallback", "%llu", (unsigned long long)stats.round_robin_fallback);
+    if (settings.io_uring_zcrx != NULL) {
+        /* zero-copy receive, see thread.c */
+        struct io_uring_zcrx_totals z;
+        char hist[IO_ZCRX_HIST * 21 + 1];
+        size_t used = 0;
+        io_uring_zcrx_totals(&z);
+        hist[0] = '\0';
+        for (int b = 0; b < IO_ZCRX_HIST; b++) {
+            used += snprintf(hist + used, sizeof(hist) - used, "%s%llu", b ? "," : "", (unsigned long long)z.hist[b]);
+        }
+        APPEND_STAT("io_uring_zcrx_threads", "%d", z.threads);
+        APPEND_STAT("io_uring_zcrx_buffer_size", "%u", z.buf_len);
+        APPEND_STAT("io_uring_zcrx_fragments", "%llu", (unsigned long long)z.frags);
+        APPEND_STAT("io_uring_zcrx_bytes", "%llu", (unsigned long long)z.bytes);
+        APPEND_STAT("io_uring_zcrx_copied_fragments", "%llu", (unsigned long long)z.copied_frags);
+        APPEND_STAT("io_uring_zcrx_copied_bytes", "%llu", (unsigned long long)z.copied_bytes);
+        APPEND_STAT("io_uring_zcrx_area_exhausted", "%llu", (unsigned long long)z.alloc_fail);
+        APPEND_STAT("io_uring_zcrx_receive_pauses", "%llu", (unsigned long long)z.pauses);
+        APPEND_STAT("io_uring_zcrx_fragment_sizes", "%s", hist);
+    }
 }
 
 void process_stat_settings(ADD_STAT add_stats, void *c) {
@@ -2023,6 +2125,7 @@ void process_stat_settings(ADD_STAT add_stats, void *c) {
     APPEND_STAT("watcher_logbuf_size", "%u", settings.logger_watcher_buf_size);
     APPEND_STAT("worker_logbuf_size", "%u", settings.logger_buf_size);
     APPEND_STAT("read_buf_mem_limit", "%u", settings.read_buf_mem_limit);
+    APPEND_STAT("io_uring_zcrx", "%s", settings.io_uring_zcrx ? settings.io_uring_zcrx : "");
     APPEND_STAT("track_sizes", "%s", item_stats_sizes_status() ? "yes" : "no");
     APPEND_STAT("inline_ascii_response", "%s", "no"); // setting is dead, cannot be yes.
 #ifdef HAVE_DROP_PRIVILEGES
@@ -2566,6 +2669,17 @@ static enum try_read_result try_read_network(conn *c) {
 static bool update_event(conn *c, const int new_flags) {
     assert(c != NULL);
 
+    if (conn_uses_io_uring(c) && c->io_rxzc) {
+        /* Zero-copy receive: input arrives through the one receive that
+         * stays armed, and "call me when writable" (a connection yielding
+         * with input still buffered) is a place on the ready list. */
+        if (new_flags & EV_WRITE) {
+            conn_io_uring_resched(c);
+        } else if (c->io_in_kind == IOU_IN_NONE && c->io_rxzc_end == 0) {
+            conn_io_uring_arm_recv_zc(c);
+        }
+        return true;
+    }
     if (conn_uses_io_uring(c)) {
         /* No libevent event behind these connections. Ask the ring for
          * one readiness notification instead; its completion runs the state
@@ -2632,8 +2746,13 @@ void do_accept_new_conns(const bool do_accept) {
 
 #define TRANSMIT_ONE_RESP true
 #define TRANSMIT_ALL_RESP false
+/* The first response the last _transmit_pre() of this thread did not get to
+ * (NULL: it took them all), and whether it cut a chunked item short. */
+static __thread mc_resp *transmit_pre_stop;
+static __thread bool transmit_pre_cut;
 static int _transmit_pre(conn *c, struct iovec *iovs, int iovused, bool one_resp) {
     mc_resp *resp = c->resp_head;
+    transmit_pre_cut = false;
     while (resp && iovused + resp->iovcnt < IOV_MAX-1) {
         if (resp->skip) {
             // Don't actually unchain the resp obj here since it's singly-linked.
@@ -2680,8 +2799,10 @@ static int _transmit_pre(conn *c, struct iovec *iovs, int iovused, bool one_resp
                     iovs[iovused].iov_len = resp->iov[x].iov_len;
                     iovused++;
                 }
-                if (iovused >= IOV_MAX-1)
+                if (iovused >= IOV_MAX-1) {
+                    transmit_pre_cut = true;
                     break;
+                }
             }
         } else {
             memcpy(&iovs[iovused], resp->iov, sizeof(struct iovec)*resp->iovcnt);
@@ -2694,6 +2815,7 @@ static int _transmit_pre(conn *c, struct iovec *iovs, int iovused, bool one_resp
         if (one_resp)
             break;
     }
+    transmit_pre_stop = resp;
     return iovused;
 }
 
@@ -3047,7 +3169,373 @@ static int read_into_chunked_item(conn *c) {
  * close (or after the conn object was reused for a new socket) is recognised
  * and dropped.
  */
-#define IOU_PTR_MASK 0x0000FFFFFFFFFFFCULL
+#define IOU_PTR_MASK 0x0000FFFFFFFFFFF8ULL
+static inline uint64_t conn_io_uring_tag(conn *c, unsigned int kind);
+
+/* ---- zero-copy receive (-o io_uring_zcrx) ----
+ *
+ * The worker's receive queue of the network card puts packet payloads into
+ * an area of ours (thread.c sets that up). A connection keeps one receive
+ * armed; it completes once per packet fragment with the place of the data in
+ * the area. The fragments are queued on the connection in order, and the
+ * state machine consumes them through c->read, which is tcp_read_zcrx() for
+ * these connections: the bytes of a value are copied from the area straight
+ * into the item, and a fragment that starts with a command is parsed where
+ * it is. A fragment goes back to the kernel through the refill queue when
+ * its last byte is consumed.
+ *
+ * A waiting fragment pins its buffer, and the armed receive takes everything
+ * out of the socket as it arrives, so TCP's own flow control never sees a
+ * connection that does not consume (it is waiting for a client that sends
+ * without reading the answers, say). Such a connection could take the whole
+ * area and starve every other connection of the queue. So the receive of a
+ * connection with too many fragments waiting is cancelled
+ * (conn_io_uring_rx_pressure()): its data then stays in the socket, counted
+ * against the receive buffer like any unread data, and the receive is armed
+ * again when the connection has consumed what it had. */
+
+struct io_rxzc_ready {
+    conn *c;
+    uint16_t gen;
+};
+
+/* Queue a fragment for return. The refill queue cannot hold more than the
+ * kernel has not picked up yet; what does not fit waits in a backlog. */
+static void thread_zcrx_return(LIBEVENT_THREAD *t, uint64_t off, uint32_t len) {
+    if (t->zcrx_nbacklog == 0 &&
+        t->zcrx_rq_tail - io_uring_smp_load_acquire(t->zcrx_khead) < t->zcrx_rq_entries)
+    {
+        struct io_uring_zcrx_rqe *rqe = &t->zcrx_rqes[t->zcrx_rq_tail & (t->zcrx_rq_entries - 1)];
+        rqe->off = off | t->zcrx_token;
+        rqe->len = len;
+        rqe->__pad = 0;
+        t->zcrx_rq_tail++;
+        t->zcrx_dirty = true;
+        return;
+    }
+    if (t->zcrx_nbacklog == t->zcrx_backlog_cap) {
+        int cap = t->zcrx_backlog_cap ? t->zcrx_backlog_cap * 2 : 1024;
+        struct io_uring_zcrx_rqe *n = realloc(t->zcrx_backlog, sizeof(*n) * cap);
+        if (n == NULL) {
+            fprintf(stderr, "Failed to grow the zero-copy receive backlog\n");
+            abort();
+        }
+        t->zcrx_backlog = n;
+        t->zcrx_backlog_cap = cap;
+    }
+    t->zcrx_backlog[t->zcrx_nbacklog].off = off | t->zcrx_token;
+    t->zcrx_backlog[t->zcrx_nbacklog].len = len;
+    t->zcrx_backlog[t->zcrx_nbacklog].__pad = 0;
+    t->zcrx_nbacklog++;
+}
+
+/* Once per trip through the worker loop: publish the returned fragments. */
+void thread_zcrx_flush(LIBEVENT_THREAD *t) {
+    if (t->zcrx_nbacklog > 0) {
+        unsigned head = io_uring_smp_load_acquire(t->zcrx_khead);
+        int moved = 0;
+        while (moved < t->zcrx_nbacklog && t->zcrx_rq_tail - head < t->zcrx_rq_entries) {
+            t->zcrx_rqes[t->zcrx_rq_tail & (t->zcrx_rq_entries - 1)] = t->zcrx_backlog[moved++];
+            t->zcrx_rq_tail++;
+            t->zcrx_dirty = true;
+        }
+        if (moved > 0) {
+            memmove(t->zcrx_backlog, t->zcrx_backlog + moved, sizeof(*t->zcrx_backlog) * (t->zcrx_nbacklog - moved));
+            t->zcrx_nbacklog -= moved;
+        }
+    }
+    if (t->zcrx_dirty) {
+        io_uring_smp_store_release(t->zcrx_ktail, t->zcrx_rq_tail);
+        t->zcrx_dirty = false;
+        if (t->zcrx_nodev) {
+            /* IORING_REGISTER_ZCRX_CTRL with ZCRX_CTRL_FLUSH_RQ: without a
+             * card nothing takes the returned fragments back by itself */
+            struct { __u32 zcrx_id, op; __u64 resv[2]; __u64 arg[6]; } ctrl;
+            memset(&ctrl, 0, sizeof(ctrl));
+            ctrl.zcrx_id = t->zcrx_id;
+            io_uring_register(t->ring->ring_fd, 36, &ctrl, 0);
+        }
+    }
+}
+
+/* The connection is done with this fragment. */
+static void conn_io_uring_frag_done(conn *c, struct io_rx_frag *f) {
+    LIBEVENT_THREAD *t = c->thread;
+    if (f->off & IO_RX_FRAG_PROVIDED) {
+        io_uring_buf_recycle(t, (int)(f->off & 0xffff));
+    } else {
+        thread_zcrx_return(t, f->off, f->total);
+    }
+    f->next = t->zcrx_free_frags;
+    t->zcrx_free_frags = f;
+}
+
+/* c->read of a zero-copy receive connection: take bytes from the queued
+ * fragments. Behaves like read(2) on a non-blocking socket. */
+static ssize_t tcp_read_zcrx(conn *c, void *buf, size_t count) {
+    size_t done = 0;
+    struct io_rx_frag *f;
+    while (done < count && (f = c->io_rx_head) != NULL) {
+        size_t n = f->len < count - done ? f->len : count - done;
+        memcpy((char *)buf + done, f->ptr, n);
+        done += n;
+        f->ptr += n;
+        f->len -= n;
+        if (f->len == 0) {
+            c->io_rx_head = f->next;
+            if (c->io_rx_head == NULL) {
+                c->io_rx_tail = NULL;
+            }
+            c->io_rx_queued--;
+            c->thread->zcrx_queued--;
+            conn_io_uring_frag_done(c, f);
+        }
+    }
+    if (done > 0 || count == 0) {
+        return done;
+    }
+    if (c->io_rxzc_end == 1) {
+        return 0;
+    }
+    errno = c->io_rxzc_end < 0 ? -c->io_rxzc_end : EAGAIN;
+    return -1;
+}
+
+/* The connection keeps unparsed input that sits in a fragment (a command
+ * that does not end there): move it to a buffer of our own, which has room
+ * for the rest, and let the fragment go. */
+static bool conn_io_uring_rbuf_own(conn *c) {
+    char *tmp = do_cache_alloc(c->thread->rbuf_cache);
+    if (tmp == NULL || c->rbytes > READ_BUFFER_SIZE) {
+        if (tmp != NULL) {
+            do_cache_free(c->thread->rbuf_cache, tmp);
+        }
+        return false;
+    }
+    memcpy(tmp, c->rcurr, c->rbytes);
+    conn_io_uring_frag_done(c, c->rbuf_frag);
+    c->rbuf_frag = NULL;
+    c->rbuf = c->rcurr = tmp;
+    c->rsize = READ_BUFFER_SIZE;
+    return true;
+}
+
+/* Called by the worker that takes a new connection, before its state machine
+ * first runs: on a worker with zero-copy receive, all input of a plain TCP
+ * connection comes through the ring. */
+void conn_io_uring_use_zcrx(conn *c) {
+    if (c->thread != NULL && (c->thread->zcrx_on || c->thread->rx_multishot) &&
+        c->transport == tcp_transport && !c->ssl_enabled) {
+        c->read = tcp_read_zcrx;
+        c->io_rxzc = true;
+    }
+}
+
+static void conn_io_uring_arm_recv_zc(conn *c) {
+    LIBEVENT_THREAD *t = c->thread;
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+    if (t->zcrx_on) {
+        io_uring_prep_rw(IORING_OP_RECV_ZC, sqe, c->sfd, NULL, 0, 0);
+        sqe->ioprio |= IORING_RECV_MULTISHOT;
+        sqe->zcrx_ifq_idx = t->zcrx_id;
+    } else {
+        /* MEMCACHED_IO_URING_MULTISHOT: the same arrangement with provided
+         * buffers, which the kernel copies into */
+        io_uring_prep_recv_multishot(sqe, c->sfd, NULL, 0, 0);
+        sqe->flags |= IOSQE_BUFFER_SELECT;
+        sqe->buf_group = t->io_uring_bgid;
+    }
+    io_uring_sqe_set_data64(sqe, conn_io_uring_tag(c, IOU_OP_IN) | IOU_FLAG_RXZC);
+    c->io_in_kind = IOU_IN_RECV_ZC;
+    c->io_rx_pausing = false;
+    c->io_rx_pause_at = t->zcrx_frag_cap;
+}
+
+/* Called for a connection that got fragments, after it had its chance to
+ * consume them (conn_io_uring_zcrx_run()): cancel its receive if too many
+ * are still waiting. Normally that is zcrx_frag_cap; when the worker as a
+ * whole has a quarter of its buffers waiting, a handful. The receive ends
+ * with -ECANCELED after delivering what was already on its way, see
+ * conn_io_uring_rxzc(). A cancellation can miss a receive that is just
+ * running; it is asked for again when the queue has doubled. */
+static void conn_io_uring_rx_pressure(LIBEVENT_THREAD *t, conn *c) {
+    if (c->io_in_kind != IOU_IN_RECV_ZC) {
+        return;
+    }
+    int limit = c->io_rx_pause_at;
+    if (!c->io_rx_pausing && t->zcrx_queued >= t->zcrx_queued_high && limit > IO_RX_PRESSURE_FRAGS) {
+        limit = IO_RX_PRESSURE_FRAGS;
+    }
+    if (c->io_rx_queued < limit) {
+        return;
+    }
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+    io_uring_prep_cancel64(sqe, conn_io_uring_tag(c, IOU_OP_IN) | IOU_FLAG_RXZC, 0);
+    io_uring_sqe_set_data64(sqe, (IOU_AUX_IGNORE << 2) | IOU_OP_AUX);
+    c->io_rx_pausing = true;
+    c->io_rx_pause_at = c->io_rx_queued * 2;
+    t->zcrx_pauses++;
+}
+
+/* A completion of a zero-copy receive: a fragment (res > 0), or its end. */
+static void conn_io_uring_rxzc(LIBEVENT_THREAD *t, conn *c, bool live, int res, uint64_t off, unsigned int cqe_flags) {
+    char *data;
+    bool ended = false;
+    if (t->zcrx_on) {
+        off &= ~IORING_ZCRX_AREA_MASK;
+        data = t->zcrx_area + off;
+    } else {
+        /* multishot receive: the data is in a provided buffer, and the
+         * receive ends when a completion does not promise more */
+        int bid = (cqe_flags & IORING_CQE_F_BUFFER) ? (int)(cqe_flags >> IORING_CQE_BUFFER_SHIFT) : -1;
+        off = IO_RX_FRAG_PROVIDED | (uint64_t)(bid & 0xffff);
+        data = bid >= 0 ? io_uring_buf_get_ptr(t, bid) : NULL;
+        ended = !(cqe_flags & IORING_CQE_F_MORE);
+        if (res > 0 && data == NULL) {
+            res = -EIO;
+        } else if (res <= 0 && bid >= 0) {
+            io_uring_buf_recycle(t, bid);
+        }
+        if (live && c->io_in_kind == IOU_IN_RECV_ZC && ended && res > 0) {
+            /* The kernel stopped after this chunk: conn_waiting arms the
+             * receive again. (Out of provided buffers, -ENOBUFS, is handled
+             * with the other endings below.) */
+            c->io_in_kind = IOU_IN_NONE;
+        }
+    }
+    if (res > 0) {
+        t->zcrx_frags++;
+        t->zcrx_bytes += res;
+        t->zcrx_hist[io_zcrx_bucket(res)]++;
+        if (!live || (c->io_in_kind != IOU_IN_RECV_ZC && !ended)) {
+            /* nobody is waiting for it any more */
+            if (t->zcrx_on) {
+                thread_zcrx_return(t, off, res);
+            } else {
+                io_uring_buf_recycle(t, (int)(off & 0xffff));
+            }
+            return;
+        }
+        struct io_rx_frag *f = t->zcrx_free_frags;
+        if (f != NULL) {
+            t->zcrx_free_frags = f->next;
+        } else if ((f = malloc(sizeof(*f))) == NULL) {
+            fprintf(stderr, "Failed to allocate a receive fragment\n");
+            abort();
+        }
+        f->next = NULL;
+        f->ptr = data;
+        f->len = f->total = res;
+        f->off = off;
+        if (c->io_rx_tail != NULL) {
+            c->io_rx_tail->next = f;
+        } else {
+            c->io_rx_head = f;
+        }
+        c->io_rx_tail = f;
+        c->io_rx_queued++;
+        t->zcrx_queued++;
+    } else {
+        if (!live || c->io_in_kind != IOU_IN_RECV_ZC) {
+            return;
+        }
+        bool paused = c->io_rx_pausing && res == -ECANCELED;
+        c->io_in_kind = IOU_IN_NONE;
+        c->io_rx_pausing = false;
+        if (paused || res == -ENOSPC || res == -ENOMEM || res == -EINTR || res == -ENOBUFS) {
+            /* Not the end of the connection: we stopped the receive
+             * ourselves, or the kernel did for want of room (in the
+             * completion queue, or in the area for data it had to copy).
+             * The state machine arms it again when it has consumed what is
+             * queued and waits for more. */
+        } else if (res == -EPROTONOSUPPORT && t->zcrx_on && c->io_rx_head == NULL && c->rbuf_frag == NULL) {
+            /* Not a socket the kernel can receive from without copying (TCP
+             * with another protocol on top, say). Nothing was read: this
+             * connection is read the usual ways. */
+            c->io_rxzc = false;
+            c->read = tcp_read;
+        } else {
+            c->io_rxzc_end = res == 0 ? 1 : (res == -EAGAIN ? -EIO : res);
+        }
+    }
+    /* Run the connection once all completions of this batch are in: the
+     * fragments of one value usually arrive together. */
+    if (t->zcrx_nready == t->zcrx_ready_cap) {
+        int cap = t->zcrx_ready_cap ? t->zcrx_ready_cap * 2 : 256;
+        struct io_rxzc_ready *n = realloc(t->zcrx_ready, sizeof(*n) * cap);
+        if (n == NULL) {
+            fprintf(stderr, "Failed to grow the zero-copy receive ready list\n");
+            abort();
+        }
+        t->zcrx_ready = n;
+        t->zcrx_ready_cap = cap;
+    }
+    if (t->zcrx_nready > 0 && t->zcrx_ready[t->zcrx_nready - 1].c == c) {
+        return; /* the usual case: consecutive fragments of one connection */
+    }
+    t->zcrx_ready[t->zcrx_nready].c = c;
+    t->zcrx_ready[t->zcrx_nready].gen = c->io_gen;
+    t->zcrx_nready++;
+}
+
+/* A connection with a zero-copy receive armed wants its state machine run
+ * again on the worker's next trip (it yielded with input still buffered).
+ * No completion of its own will do that, so it goes on the ready list, and a
+ * no-op keeps the worker from sleeping. */
+static void conn_io_uring_resched(conn *c) {
+    LIBEVENT_THREAD *t = c->thread;
+    if (t->zcrx_nready == t->zcrx_ready_cap) {
+        int cap = t->zcrx_ready_cap ? t->zcrx_ready_cap * 2 : 256;
+        struct io_rxzc_ready *n = realloc(t->zcrx_ready, sizeof(*n) * cap);
+        if (n == NULL) {
+            fprintf(stderr, "Failed to grow the zero-copy receive ready list\n");
+            abort();
+        }
+        t->zcrx_ready = n;
+        t->zcrx_ready_cap = cap;
+    }
+    t->zcrx_ready[t->zcrx_nready].c = c;
+    t->zcrx_ready[t->zcrx_nready].gen = c->io_gen;
+    t->zcrx_nready++;
+    struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
+    io_uring_prep_nop(sqe);
+    io_uring_sqe_set_data64(sqe, (IOU_AUX_IGNORE << 2) | IOU_OP_AUX);
+}
+
+/* After a batch of completions: let the connections that got input carry on,
+ * if input is what they are waiting for. One that is busy sending finds the
+ * fragments when it comes back to conn_waiting. */
+void conn_io_uring_zcrx_run(LIBEVENT_THREAD *t) {
+    /* entries added while this runs (conn_io_uring_resched) are for the next trip */
+    int n = t->zcrx_nready;
+    for (int x = 0; x < n; x++) {
+        conn *c = t->zcrx_ready[x].c;
+        uint16_t gen = t->zcrx_ready[x].gen;
+        if (gen != c->io_gen) {
+            continue;
+        }
+        if (!c->io_send_inflight) {
+            bool run = true;
+            if (c->state == conn_waiting) {
+                conn_set_state(c, conn_read);
+            } else if (c->state != conn_nread && c->state != conn_swallow && c->state != conn_new_cmd) {
+                run = false;
+            }
+            if (run) {
+                drive_machine(c);
+            }
+        }
+        /* Still the same connection, and still holding what it got: it is
+         * not consuming (its answers are not being read, most likely). */
+        if (gen == c->io_gen && c->io_rx_queued > 0) {
+            conn_io_uring_rx_pressure(t, c);
+        }
+    }
+    if (t->zcrx_nready > n) {
+        memmove(t->zcrx_ready, t->zcrx_ready + n, sizeof(*t->zcrx_ready) * (t->zcrx_nready - n));
+    }
+    t->zcrx_nready -= n;
+}
 
 static inline uint64_t conn_io_uring_tag(conn *c, unsigned int kind) {
     assert((((uintptr_t)c) & ~IOU_PTR_MASK) == 0);
@@ -3138,10 +3626,47 @@ static bool conn_io_uring_queue_send(conn *c) {
                  iovused < IOV_MAX - 16 && total <= INT_MAX &&
                  (c->io_in_kind == IOU_IN_NONE || c->io_in_kind == IOU_IN_RECV_SEL);
 
+    /* Experimental, MEMCACHED_IO_URING_ZC=<bytes>: a send of at least that
+     * many bytes goes out without being copied into the socket buffer. See
+     * struct io_zc_rec for what that means for the responses. A response
+     * that an earlier zero-copy send still holds (it was cut short, or the
+     * send failed) is sent by copy. */
+    struct io_zc_rec *rec = NULL;
+    if (t->io_zc_min > 0 && total >= (size_t)t->io_zc_min && !c->io_zc_off && !transmit_pre_cut) {
+        mc_resp *stop = transmit_pre_stop;
+        bool clean = true;
+        for (mc_resp *r = c->resp_head; r != stop; r = r->next) {
+            if (r->zc_rec != NULL) {
+                clean = false;
+                break;
+            }
+        }
+        if (clean && (rec = malloc(sizeof(*rec))) != NULL) {
+            rec->c = c;
+            rec->gen = c->io_gen;
+            rec->notif_seen = false;
+            rec->refs = 0;
+            rec->held = NULL;
+            for (mc_resp *r = c->resp_head; r != stop; r = r->next) {
+                r->zc_rec = rec;
+                rec->refs++;
+            }
+            quiet = false;
+        }
+    }
+
     struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
-    io_uring_prep_sendmsg(sqe, c->sfd, &c->io_msg,
-                          MSG_NOSIGNAL | MSG_WAITALL | (quiet ? MSG_DONTWAIT : 0));
-    io_uring_sqe_set_data64(sqe, conn_io_uring_tag(c, IOU_OP_SEND));
+    if (rec != NULL) {
+        io_uring_prep_sendmsg_zc(sqe, c->sfd, &c->io_msg, MSG_NOSIGNAL | MSG_WAITALL);
+        sqe->ioprio |= IORING_SEND_ZC_REPORT_USAGE;
+        io_uring_sqe_set_data64(sqe, (uint64_t)(uintptr_t)rec | IOU_OP_SENDZC);
+        t->io_zc_sends++;
+    } else {
+        io_uring_prep_sendmsg(sqe, c->sfd, &c->io_msg,
+                              MSG_NOSIGNAL | MSG_WAITALL | (quiet ? MSG_DONTWAIT : 0));
+        io_uring_sqe_set_data64(sqe, conn_io_uring_tag(c, IOU_OP_SEND));
+    }
+    c->io_zc_rec = rec;
     c->io_send_inflight = true;
     c->io_send_quiet = quiet;
     c->io_send_short = false;
@@ -3189,12 +3714,15 @@ static void conn_io_uring_detach(conn *c) {
     {
         if (c->io_in_kind != IOU_IN_NONE) {
             struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
-            io_uring_prep_cancel64(sqe, conn_io_uring_tag(c, IOU_OP_IN), 0);
+            io_uring_prep_cancel64(sqe, conn_io_uring_tag(c, IOU_OP_IN) |
+                                   (c->io_in_kind == IOU_IN_RECV_ZC ? IOU_FLAG_RXZC : 0), 0);
             io_uring_sqe_set_data64(sqe, (IOU_AUX_IGNORE << 2) | IOU_OP_AUX);
         }
         if (c->io_send_inflight) {
             struct io_uring_sqe *sqe = thread_io_uring_get_sqe(t);
-            io_uring_prep_cancel64(sqe, conn_io_uring_tag(c, IOU_OP_SEND), 0);
+            io_uring_prep_cancel64(sqe, c->io_zc_rec != NULL ?
+                                   ((uint64_t)(uintptr_t)c->io_zc_rec | IOU_OP_SENDZC) :
+                                   conn_io_uring_tag(c, IOU_OP_SEND), 0);
             io_uring_sqe_set_data64(sqe, (IOU_AUX_IGNORE << 2) | IOU_OP_AUX);
         }
         /* The caller is about to close the socket or give it away. An SQE of
@@ -3211,16 +3739,37 @@ static void conn_io_uring_detach(conn *c) {
         }
         c->io_rx_ready = false;
     }
+    /* zero-copy receive fragments nobody will consume */
+    while (c->io_rx_head != NULL) {
+        struct io_rx_frag *f = c->io_rx_head;
+        c->io_rx_head = f->next;
+        conn_io_uring_frag_done(c, f);
+    }
+    t->zcrx_queued -= c->io_rx_queued;
+    c->io_rx_queued = 0;
+    c->io_rx_pausing = false;
+    c->io_rx_tail = NULL;
     c->io_in_kind = IOU_IN_NONE;
     c->io_send_inflight = false;
     c->io_send_quiet = false;
+    c->io_zc_rec = NULL;
     c->io_gen++;
 }
 
 /* A sendmsg finished. */
 static void conn_io_uring_send_done(conn *c, int res) {
+    bool was_zc = c->io_zc_rec != NULL;
+    c->io_zc_rec = NULL;
     c->io_send_inflight = false;
     c->io_send_quiet = false;
+    if (was_zc && (res == -ENOMEM || res == -ENOBUFS || res == -EOPNOTSUPP)) {
+        /* The kernel would not pin the memory (the pages of zero-copy sends
+         * in flight count against RLIMIT_MEMLOCK unless the process has
+         * CAP_IPC_LOCK) or the socket cannot do it. Nothing went out: send
+         * by copy, now and from here on. */
+        c->io_zc_off = true;
+        res = -EAGAIN;
+    }
     /* Short, or nothing at all: the socket buffer is full (or an error
      * occurred that the next send reports). The rest waits for space. */
     c->io_send_wait = res == -EAGAIN || (res >= 0 && (size_t)res < c->io_send_len);
@@ -3357,8 +3906,44 @@ void conn_io_uring_settle_quiet(LIBEVENT_THREAD *t) {
 }
 
 /* Completion of one of a connection's SQEs. */
-void conn_io_uring_complete(LIBEVENT_THREAD *t, uint64_t user_data, int res, unsigned int cqe_flags) {
+/* One of the two completions of a zero-copy send: its result, then (flagged
+ * F_NOTIF) the kernel letting go of the memory. A result without F_MORE has
+ * no notification behind it. */
+static void conn_io_uring_zc_complete(LIBEVENT_THREAD *t, uint64_t user_data, int res, unsigned int cqe_flags) {
+    struct io_zc_rec *rec = (struct io_zc_rec *)(uintptr_t)(user_data & IOU_PTR_MASK);
+    if (cqe_flags & IORING_CQE_F_NOTIF) {
+        t->io_zc_notifs++;
+        if (res & IORING_NOTIF_USAGE_ZC_COPIED) {
+            t->io_zc_copied++;
+        }
+        io_zc_rec_notified(t, rec);
+        return;
+    }
+    conn *c = rec->c;
+    /* Keep the record alive across the handler: the connection may finish
+     * its last response in there. */
+    rec->refs++;
+    if (rec->gen == c->io_gen && c->io_send_inflight && c->io_zc_rec == rec) {
+        conn_io_uring_send_done(c, res);
+    }
+    rec->refs--;
+    if (!(cqe_flags & IORING_CQE_F_MORE)) {
+        io_zc_rec_notified(t, rec);
+    } else if (rec->notif_seen && rec->refs == 0) {
+        free(rec);
+    }
+}
+
+void conn_io_uring_complete(LIBEVENT_THREAD *t, uint64_t user_data, int res, unsigned int cqe_flags, uint64_t zc_off) {
+    if ((user_data & 3) == IOU_OP_SENDZC) {
+        conn_io_uring_zc_complete(t, user_data, res, cqe_flags);
+        return;
+    }
     conn *c = (conn *)(uintptr_t)(user_data & IOU_PTR_MASK);
+    if ((user_data & 3) == IOU_OP_IN && (user_data & IOU_FLAG_RXZC)) {
+        conn_io_uring_rxzc(t, c, (uint16_t)(user_data >> 48) == c->io_gen, res, zc_off, cqe_flags);
+        return;
+    }
     int bid = (cqe_flags & IORING_CQE_F_BUFFER) ? (int)(cqe_flags >> IORING_CQE_BUFFER_SHIFT) : -1;
 
     if ((uint16_t)(user_data >> 48) != c->io_gen) {
@@ -3533,6 +4118,25 @@ void drive_machine(conn *c) {
                  * nothing buffered the kernel picks a provided buffer for
                  * the next request; a partly received command keeps its
                  * buffer and is completed by the classic read path. */
+                if (c->io_rxzc) {
+                    /* Zero-copy receive: one receive stays armed, and what
+                     * it delivered meanwhile is queued on the connection. */
+                    if (c->io_rx_head != NULL || c->io_rxzc_end != 0) {
+                        conn_set_state(c, conn_read);
+                        break;
+                    }
+                    /* Waiting for the rest of a command that began in a
+                     * fragment: not while holding on to receive memory. */
+                    if (c->rbuf_frag != NULL && !conn_io_uring_rbuf_own(c)) {
+                        conn_set_state(c, conn_closing);
+                        break;
+                    }
+                    if (c->io_in_kind == IOU_IN_NONE) {
+                        conn_io_uring_arm_recv_zc(c);
+                    }
+                    stop = true;
+                    break;
+                }
                 if (c->io_rx_ready) {
                     /* the next request arrived while the send was in flight */
                     c->io_rx_ready = false;
@@ -3564,6 +4168,29 @@ void drive_machine(conn *c) {
             break;
 
         case conn_read:
+            if (c->io_rxzc && c->rbuf == NULL && c->io_rx_head != NULL) {
+                /* Zero-copy receive with nothing buffered: parse the next
+                 * fragment where it is. */
+                struct io_rx_frag *f = c->io_rx_head;
+                c->io_rx_head = f->next;
+                if (c->io_rx_head == NULL) {
+                    c->io_rx_tail = NULL;
+                }
+                c->io_rx_queued--;
+                c->thread->zcrx_queued--;
+                c->rbuf_frag = f;
+                c->rbuf = c->rcurr = f->ptr;
+                c->rsize = c->rbytes = f->len;
+                pthread_mutex_lock(&c->thread->stats.mutex);
+                c->thread->stats.bytes_read += f->len;
+                pthread_mutex_unlock(&c->thread->stats.mutex);
+                conn_set_state(c, conn_parse_cmd);
+                break;
+            }
+            if (c->rbuf_frag != NULL && !conn_io_uring_rbuf_own(c)) {
+                conn_set_state(c, conn_closing);
+                break;
+            }
             if (!IS_UDP(c->transport)) {
                 // Assign a read buffer if necessary.
                 if (!rbuf_alloc(c)) {
@@ -3632,7 +4259,8 @@ void drive_machine(conn *c) {
                 pthread_mutex_lock(&c->thread->stats.mutex);
                 c->thread->stats.conn_yields++;
                 pthread_mutex_unlock(&c->thread->stats.mutex);
-                if (conn_uses_io_uring(c) && c->rbytes == 0) {
+                bool rx_queued = c->io_rxzc && c->io_rx_head != NULL;
+                if (conn_uses_io_uring(c) && c->rbytes == 0 && !rx_queued) {
                     /* Nothing is buffered, so there is nothing to come back
                      * for. With libevent the read event stays registered
                      * and wakes the connection when more arrives; on the
@@ -3643,12 +4271,14 @@ void drive_machine(conn *c) {
                     conn_set_state(c, conn_waiting);
                     break;
                 }
-                if (c->rbytes > 0) {
+                if (c->rbytes > 0 || rx_queued) {
                     /* We have already read in data into the input buffer,
                        so libevent will most likely not signal read events
                        on the socket (unless more data is available. As a
                        hack we should just put in a request to write data,
                        because that should be possible ;-)
+                       (With zero-copy receive the input can also be
+                       fragments still queued on the connection.)
                     */
                     if (!update_event(c, EV_WRITE | EV_PERSIST)) {
                         if (settings.verbose > 0)
@@ -3715,7 +4345,7 @@ void drive_machine(conn *c) {
             }
 
             if (res == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (conn_uses_io_uring(c) && c->io_in_kind == IOU_IN_NONE &&
+                if (conn_uses_io_uring(c) && !c->io_rxzc && c->io_in_kind == IOU_IN_NONE &&
                     (c->item_malloced || ((((item *)c->item)->it_flags & ITEM_CHUNKED) == 0))) {
                     /* The rest of the value has not arrived yet (what was
                      * in the socket has just been read above). Have the
@@ -3888,6 +4518,24 @@ void drive_machine(conn *c) {
 
         case conn_watch:
             /* We handed off our connection to the logger thread. */
+            if (conn_uses_io_uring(c)) {
+                /* (Or to the LRU crawler.) Nothing of this worker's receive
+                 * memory stays with the connection: the side thread may be
+                 * the one to close it, and must not touch the worker's
+                 * buffer ring or receive area. */
+                if (c->rbuf_frag != NULL && c->rbytes > 0 && !conn_io_uring_rbuf_own(c)) {
+                    c->rbytes = 0; /* no buffer to keep it in */
+                }
+                rbuf_release(c);
+            }
+            if (c->io_rxzc) {
+                /* The side thread reads the socket itself, to notice that
+                 * the peer is gone: no more input through this worker's
+                 * ring. conn_worker_readd() undoes this if the connection
+                 * comes back. */
+                c->io_rxzc = false;
+                c->read = tcp_read;
+            }
             stop = true;
             break;
         case conn_io_queue:
@@ -4640,6 +5288,12 @@ static void usage(void) {
            "                          0 means unlimited (default: %u)\n",
            settings.read_buf_mem_limit);
     verify_default("read_buf_mem_limit", settings.read_buf_mem_limit == 0);
+    printf("   - io_uring_zcrx:       <interface>:<first rx queue>[:<area MB>[:<buffer bytes>]]\n"
+           "                          with -O: zero-copy receive. worker thread n takes over\n"
+           "                          receive queue first+n of the network card; the card has\n"
+           "                          to steer this server's connections to those queues.\n"
+           "                          see doc/io_uring_zcrx.txt (default: off; area 256 MB per\n"
+           "                          thread, buffers of 16384 bytes)\n");
     printf("   - no_lru_maintainer:   disable new LRU system + background thread.\n"
            "   - hot_lru_pct:         pct of slab memory to reserve for hot lru.\n"
            "                          (requires lru_maintainer, default pct: %d)\n"
@@ -5319,6 +5973,7 @@ int main (int argc, char **argv) {
         DROP_PRIVILEGES,
         RESP_OBJ_MEM_LIMIT,
         READ_BUF_MEM_LIMIT,
+        IO_URING_ZCRX,
         HUGEPAGES,
         NO_HUGEPAGES,
         HUGEPAGE_SIZE,
@@ -5386,6 +6041,7 @@ int main (int argc, char **argv) {
         [DROP_PRIVILEGES] = "drop_privileges",
         [RESP_OBJ_MEM_LIMIT] = "resp_obj_mem_limit",
         [READ_BUF_MEM_LIMIT] = "read_buf_mem_limit",
+        [IO_URING_ZCRX] = "io_uring_zcrx",
         [HUGEPAGES] = "hugepages",
         [NO_HUGEPAGES] = "no_hugepages",
         [HUGEPAGE_SIZE] = "hugepage_size",
@@ -6149,6 +6805,14 @@ int main (int argc, char **argv) {
                 // TODO: Remove at some point in the future.
                 fprintf(stderr, "DEPRECATED: resp_obj_mem_limit no longer used. See read_buf_mem_limit,\n");
                 break;
+            case IO_URING_ZCRX:
+                if (subopts_value == NULL || io_uring_zcrx_check(subopts_value) != NULL) {
+                    fprintf(stderr, "io_uring_zcrx=%s: %s\n", subopts_value ? subopts_value : "",
+                            subopts_value ? io_uring_zcrx_check(subopts_value) : "missing argument");
+                    return 1;
+                }
+                settings.io_uring_zcrx = strdup(subopts_value);
+                break;
             case READ_BUF_MEM_LIMIT:
                 if (subopts_value == NULL) {
                     fprintf(stderr, "Missing read_buf_mem_limit argument\n");
@@ -6370,6 +7034,15 @@ int main (int argc, char **argv) {
 
     if (settings.use_io_uring_registered_buffers && !settings.use_io_uring) {
         fprintf(stderr, "ERROR: io_uring registered buffers require io_uring to be enabled (-O flag).\n");
+        exit(EX_USAGE);
+    }
+    if (settings.io_uring_zcrx != NULL && !settings.use_io_uring) {
+        fprintf(stderr, "ERROR: io_uring_zcrx requires io_uring to be enabled (-O flag).\n");
+        exit(EX_USAGE);
+    }
+    if (settings.io_uring_zcrx != NULL && settings.num_napi_ids) {
+        fprintf(stderr, "ERROR: io_uring_zcrx assigns connections to threads by receive queue itself: "
+                        "it cannot be combined with -N.\n");
         exit(EX_USAGE);
     }
     if (settings.use_io_uring) {

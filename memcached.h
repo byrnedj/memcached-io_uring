@@ -480,6 +480,7 @@ struct settings {
     bool use_cas;
     bool use_io_uring;
     bool use_io_uring_registered_buffers;
+    char *io_uring_zcrx;      /* -o io_uring_zcrx: <interface>:<first rx queue>[:<area MB>[:<buffer bytes>]] */
     int io_uring_depth;
     int io_uring_buf_count;
     enum protocol binding_protocol;
@@ -730,6 +731,20 @@ struct thread_notify {
 };
 
 typedef struct _mc_resp_bundle mc_resp_bundle;
+struct io_zc_rec;
+struct io_rxzc_ready;
+#define IO_ZCRX_HIST 12           /* fragment size classes: up to 64 bytes, 128, ... 64 kB, larger */
+#define IO_RX_FRAG_CAP 64         /* default of zcrx_frag_cap */
+#define IO_RX_PRESSURE_FRAGS 8
+struct io_uring_zcrx_rqe;
+/* A fragment of received data in a worker's zero-copy receive area. */
+struct io_rx_frag {
+    struct io_rx_frag *next;
+    char *ptr;                    /* what is left of it */
+    uint32_t len;
+    uint32_t total;               /* its full length and place in the area, for the return */
+    uint64_t off;
+};
 typedef struct {
     pthread_t thread_id;        /* unique ID of this thread */
     struct event_base *base;    /* libevent handle this thread uses */
@@ -758,6 +773,37 @@ typedef struct {
     int io_iov_used;              /* used entries of io_iovs */
     struct iovec *io_iovs;        /* scratch iovecs for queued sends */
     bool io_quiet_ok;             /* kernel supports quiet sends, see thread.c */
+    /* zero-copy receive, see thread_io_uring_zcrx_setup() */
+    bool zcrx_on;
+    uint32_t zcrx_id;
+    char *zcrx_area;
+    uint64_t zcrx_token;
+    struct io_uring_zcrx_rqe *zcrx_rqes; /* refill queue: fragments going back to the kernel */
+    unsigned *zcrx_khead, *zcrx_ktail;
+    unsigned zcrx_rq_entries, zcrx_rq_tail;
+    bool zcrx_dirty;              /* zcrx_rq_tail not published yet */
+    bool zcrx_nodev;              /* test mode without a network card */
+    bool zcrx_event_fired;        /* the kernel's "area exhausted" event has to be armed again */
+    unsigned zcrx_ifindex, zcrx_rxq; /* the receive queue this worker owns */
+    unsigned zcrx_buf_len, zcrx_area_mb;
+    bool rx_multishot;            /* receives stay armed and deliver provided buffers as fragments */
+    int zcrx_queued;              /* fragments waiting on connections of this worker */
+    int zcrx_queued_high;         /* from here on connections are held to IO_RX_PRESSURE_FRAGS each */
+    int zcrx_frag_cap;            /* fragments one connection may have waiting before its receive pauses */
+    uint64_t zcrx_pauses;         /* times a receive was paused for that */
+    uint64_t zcrx_alloc_fail;     /* times the kernel reported the area exhausted */
+    uint64_t zcrx_hist[IO_ZCRX_HIST]; /* fragments by size, see io_zcrx_bucket() */
+    struct io_uring_zcrx_rqe *zcrx_backlog; /* returns that did not fit the queue */
+    int zcrx_nbacklog, zcrx_backlog_cap;
+    struct io_rx_frag *zcrx_free_frags;
+    struct io_rxzc_ready *zcrx_ready; /* connections that got fragments in this batch */
+    int zcrx_nready, zcrx_ready_cap;
+    uint64_t zcrx_frags, zcrx_bytes;
+    uint64_t *zcrx_stats;         /* the kernel's counters: fragments it copied, their bytes */
+    long io_zc_min;               /* zero-copy sends from this many bytes on, 0: never */
+    uint64_t io_zc_sends;         /* zero-copy sends queued */
+    uint64_t io_zc_notifs;        /* their notifications seen */
+    uint64_t io_zc_copied;        /* of which the kernel copied the data after all */
     int io_quiet_mode;            /* 0 never, 1 always, 2 only while the thread is not busy */
     unsigned int io_last_batch;   /* completions handled in the last loop iteration */
     bool io_settle_armed;         /* the settle timeout is outstanding */
@@ -809,6 +855,7 @@ typedef struct _mc_resp {
     io_pending_t *io_pending; /* pending IO descriptor for this response */
 
     item *item; /* item associated with this response object, with reference held */
+    struct io_zc_rec *zc_rec; /* a zero-copy send reads from this response, see memcached.c */
     struct iovec iov[MC_RESP_IOVCOUNT]; /* built-in iovecs to simplify network code */
     int chunked_total; /* total amount of chunked item data to send. */
     uint8_t iovcnt;
@@ -951,10 +998,19 @@ struct conn {
     bool io_send_quiet;       /* ...which posts a completion only if it falls short */
     bool io_send_short;       /* ...and that completion was seen on the ring */
     bool io_send_wait;        /* the next sendmsg may wait for socket space */
+    bool io_zc_off;           /* no zero-copy sends on this connection (any more) */
+    struct io_zc_rec *io_zc_rec; /* the zero-copy send in flight, if it is one */
     bool io_rx_ready;         /* a recv completed while a send was in flight, not consumed yet */
     size_t io_send_len;       /* bytes of the sendmsg in flight */
     int io_big_reads;         /* see IO_URING_BIG_STEP */
     bool rbuf_provided;       /* rbuf is a provided buffer (rbuf_bid) */
+    bool io_rxzc;             /* input comes as zero-copy fragments, see tcp_read_zcrx() */
+    int io_rxzc_end;          /* that receive ended: 1 at end of stream, or a negative errno */
+    bool io_rx_pausing;       /* its cancellation was asked for, see conn_io_uring_rx_pressure() */
+    int io_rx_queued;         /* fragments in the list below */
+    int io_rx_pause_at;       /* the receive is paused when that many are waiting */
+    struct io_rx_frag *io_rx_head, *io_rx_tail; /* fragments not consumed yet, in order */
+    struct io_rx_frag *rbuf_frag; /* the fragment rbuf points into, parsed in place */
     uint16_t rbuf_bid;
     int io_rx_res;            /* result of that recv: bytes, 0 for EOF, -errno */
     int io_rx_bid;            /* its buffer id, -1 if none */
@@ -967,14 +1023,20 @@ enum io_uring_in_kind {
     IOU_IN_RECV_SEL,    /* recv into a buffer the kernel picks from the ring */
     IOU_IN_RECV_DIRECT, /* recv straight into item memory */
     IOU_IN_POLL,        /* readiness poll, then the classic non-blocking path */
+    IOU_IN_RECV_ZC,     /* zero-copy receive: stays armed, one completion per fragment */
 };
+/* Set in the user_data of a zero-copy receive next to IOU_OP_IN: its
+ * completions name memory that has to go back to the kernel even when the
+ * connection is long gone. */
+#define IOU_FLAG_RXZC 4
 
 /* The low two bits of an SQE's user_data say what completed, the top 16 bits
  * carry the connection's io_gen, the rest is the conn pointer. */
-enum io_uring_op_kind { IOU_OP_IN = 0, IOU_OP_SEND = 1, IOU_OP_AUX = 3 };
+enum io_uring_op_kind { IOU_OP_IN = 0, IOU_OP_SEND = 1, IOU_OP_SENDZC = 2, IOU_OP_AUX = 3 };
 #define IOU_AUX_NOTIFY 1 /* a worker notify fd became readable */
 #define IOU_AUX_IGNORE 2 /* completion nobody waits for (cancel) */
 #define IOU_AUX_SETTLE 3 /* the settle timeout fired */
+#define IOU_AUX_ZCRX_EVENT 4 /* zero-copy receive: the kernel found the area exhausted */
 /* A request that fills a whole provided buffer is larger than one. Those are
  * cheaper to read(2) into a buffer from the cache, which stays warm, than to
  * receive into ever different provided buffers. A connection that sends many
@@ -1050,7 +1112,26 @@ conn *conn_new(const int sfd, const enum conn_states init_state, const int event
     bool use_io_uring);
 void drive_machine(conn *c);
 void conn_stop_watching(conn *c);
-void conn_io_uring_complete(LIBEVENT_THREAD *t, uint64_t user_data, int res, unsigned int cqe_flags);
+void conn_io_uring_complete(LIBEVENT_THREAD *t, uint64_t user_data, int res, unsigned int cqe_flags, uint64_t zc_off);
+/* marks a fragment that is a provided buffer; its id is in the low bits of 'off' */
+#define IO_RX_FRAG_PROVIDED (1ULL << 63)
+void conn_io_uring_zcrx_run(LIBEVENT_THREAD *t);
+void conn_io_uring_use_zcrx(conn *c);
+void thread_zcrx_flush(LIBEVENT_THREAD *t);
+/* totals over the workers, for "stats" */
+struct io_uring_zcrx_totals {
+    int threads;
+    unsigned buf_len;
+    uint64_t frags, bytes, copied_frags, copied_bytes, alloc_fail, pauses;
+    uint64_t hist[IO_ZCRX_HIST];
+};
+void io_uring_zcrx_totals(struct io_uring_zcrx_totals *out);
+const char *io_uring_zcrx_check(const char *spec);
+static inline int io_zcrx_bucket(unsigned len) {
+    if (len <= 64) return 0;
+    int b = 32 - __builtin_clz(len - 1) - 6;
+    return b < IO_ZCRX_HIST ? b : IO_ZCRX_HIST - 1;
+}
 void conn_io_uring_settle_quiet(LIBEVENT_THREAD *t);
 struct io_uring_sqe *thread_io_uring_get_sqe(LIBEVENT_THREAD *t);
 void thread_io_uring_flush(LIBEVENT_THREAD *t);
